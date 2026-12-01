@@ -5,7 +5,7 @@ import { SubscriptionModal } from './components/SubscriptionAlert';
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 export const LiveTimer = ({ startTime }: { startTime: string | undefined }) => {
   const [elapsed, setElapsed] = useState('--:--');
 
@@ -83,18 +83,6 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { format, isSameDay, parseISO, subDays } from 'date-fns';
-import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-  Cell
-} from 'recharts';
 import { cn } from './lib/utils';
 import {
   Table,
@@ -122,7 +110,8 @@ import {
   CashTransaction,
   Customer,
   CustomerType,
-  PrintJobData
+  PrintJobData,
+  TaxBusinessInfo
 } from './types';
 
 import { db, auth } from './lib/firebase';
@@ -171,6 +160,7 @@ import { UserMgmtView } from './components/UserMgmtView';
 import { LoginView } from './components/LoginView';
 import { RegisterStoreView } from './components/RegisterStoreView';
 import { SummaryView } from './components/SummaryView';
+import { ReportsView } from './components/ReportsView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SettingsView } from './components/SettingsView';
 import { PrinterService } from './services/printerService';
@@ -182,7 +172,7 @@ import { AttendanceScanner } from "./components/AttendanceScanner";
 import { getMenuItemImage } from "./utils/foodImageHelper";
 import { KitchenView } from './components/KitchenView';
 import { UpdateChecker } from './components/UpdateChecker';
-import { checkStoreTabPermission, isTabAllowedInPackage, APP_PACKAGE_TABS } from './utils/packagePermissions';
+import { checkStoreTabPermission, isTabAllowedInPackage, resolveStorePackage, APP_PACKAGE_TABS } from './utils/packagePermissions';
 import { calculateInvoiceCost, calculateInvoiceCostSnapshot } from './utils/costHelper';
 import { isCashPayment } from './utils/reportDataIntegrity';
 import { operationId, cloneData, orderSignature, itemsSubtotal, stockQuantity, itemKey, attendanceTotals } from './utils/dataIntegrity';
@@ -190,6 +180,7 @@ import { subscribeDateRange } from './utils/completeDataSource';
 import { subscribeSharedQuery, setSharedReadScope, clearSharedReadSession } from './utils/sharedFirestoreQuery';
 import { addOrderAtomic, updateOrdersAtomic, moveTablesAtomic, recordCashAtomic, importStockAtomic, auditStockAtomic, cancelInvoiceAtomic, recordAttendanceAtomic, openShiftAtomic, finalizePayrollAtomic, unfinalizePayrollAtomic } from './services/dataOperations';
 import { autoReconcileRecentPastDays } from './services/reportReconciliation';
+import { getYearlyTaxDocId, applyLocalYearlyTaxDelta } from './utils/taxStatsHelper';
 import {
   sendDeviceNotification,
   checkNotificationPermission,
@@ -266,8 +257,8 @@ const Sidebar = ({ activeView, setView, onLogout, currentUser, unresolvedShiftsC
       return ['tables', 'shifts'].includes(item.id);
     }
     if (currentUser.role === 'cashier' || currentUser.role === 'order_cashier') {
-      // Cashier needs tables and shifts (summary is added below)
-      return ['tables', 'shifts'].includes(item.id);
+      // Cashier needs tables, shifts, and reports (daily invoice printing)
+      return ['tables', 'shifts', 'reports'].includes(item.id);
     }
     if (currentUser.role === 'kitchen') {
       return ['kitchen', 'shifts'].includes(item.id);
@@ -279,12 +270,13 @@ const Sidebar = ({ activeView, setView, onLogout, currentUser, unresolvedShiftsC
     menuItems.push({ id: 'user_mgmt', label: 'Nhân viên', icon: Shield });
   }
 
-  if (currentUser?.role !== 'admin') {
+  // Chấm công cá nhân: chỉ hiển thị cho nhân viên khi gói dịch vụ của cửa hàng có mở tính năng Chấm công
+  if (currentUser && currentUser.role !== 'admin' && isFeatureAllowedInMenu('attendance')) {
     menuItems.push({ id: 'my_payroll', label: 'Chấm công', icon: DollarSign });
   }
 
-  // Summary: only for admin, manager, cashier, order_cashier (Hidden from order staff)
-  if (currentUser && ['admin', 'manager', 'cashier', 'order_cashier'].includes(currentUser.role)) {
+  // Summary (Tổng kết): chỉ dành cho Admin và Quản lý (Đã gỡ hoàn toàn khỏi các tài khoản nhân viên)
+  if (currentUser && (currentUser.role === 'admin' || currentUser.role === 'manager')) {
     menuItems.push({ id: 'summary', label: 'Tổng kết', icon: FileText });
   }
 
@@ -1470,22 +1462,22 @@ const MenuOrdering = ({
                             <Check className="w-2.5 h-2.5" />
                           </div>
                           <span className="font-bold text-sm text-gray-900 dark:text-white">Đơn #{orderIndex + 1}</span>
-                          {systemSettings.kitchenEnabled !== false && order.status === 'ready' && (
+                          {Boolean(systemSettings.kitchenEnabled) && order.status === 'ready' && (
                             <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500 text-white font-bold animate-pulse flex items-center gap-1">
                               <CheckCheck className="w-2.5 h-2.5" /> Bếp đã xong
                             </span>
                           )}
-                          {systemSettings.kitchenEnabled !== false && order.status === 'cooking' && (
+                          {Boolean(systemSettings.kitchenEnabled) && order.status === 'cooking' && (
                             <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-600 dark:text-sky-400 font-semibold border border-sky-500/30 flex items-center gap-1">
                               <Flame className="w-2.5 h-2.5" /> Đang nấu
                             </span>
                           )}
-                          {systemSettings.kitchenEnabled !== false && order.status === 'pending' && (
+                          {Boolean(systemSettings.kitchenEnabled) && order.status === 'pending' && (
                             <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-600 dark:text-amber-400 font-semibold border border-amber-500/30 flex items-center gap-1">
                               <Clock className="w-2.5 h-2.5" /> Chờ bếp
                             </span>
                           )}
-                          {systemSettings.kitchenEnabled !== false && order.status === 'completed' && (
+                          {Boolean(systemSettings.kitchenEnabled) && order.status === 'completed' && (
                             <span className="text-[10px] px-2 py-0.5 rounded-full bg-black/10 dark:bg-white/10 text-gray-500 font-semibold">
                               Đã lên món
                             </span>
@@ -2151,136 +2143,6 @@ const MenuOrdering = ({
   );
 };
 
-const ReportsView = ({ invoices, activeOrdersCount, businessDate, isDataReady = false }: { invoices: Invoice[], activeOrdersCount: number, businessDate?: string, isDataReady?: boolean }) => {
-  const todayVn = businessDate || getVietnamBusinessDate();
-
-  // Lọc chuẩn theo ngày kinh doanh Việt Nam (hỗ trợ cả schema businessDate và legacy date ISO)
-  const todayInvoices = invoices.filter(inv => {
-    const invDateStr = inv.businessDate || getVietnamBusinessDate(inv.date);
-    return invDateStr === todayVn;
-  });
-  const todayRevenue = todayInvoices.reduce((sum, inv) => sum + inv.total, 0);
-  const todayOrders = todayInvoices.length;
-
-  const chartData = Array.from({ length: 12 }, (_, i) => {
-    const hour = i * 2;
-    const label = `${hour.toString().padStart(2, '0')}:00`;
-    const revenue = todayInvoices.reduce((sum, inv) => {
-      let invHour = 0;
-      try {
-        const d = new Date(inv.date);
-        invHour = parseInt(new Intl.DateTimeFormat('en-GB', {
-          timeZone: 'Asia/Ho_Chi_Minh',
-          hour: '2-digit',
-          hour12: false
-        }).format(d), 10);
-      } catch {
-        invHour = parseISO(inv.date).getHours();
-      }
-      if (invHour >= hour && invHour < hour + 2) {
-        return sum + inv.total;
-      }
-      return sum;
-    }, 0);
-    return { name: label, revenue };
-  });
-
-  const productSales = todayInvoices.reduce((acc: Record<string, { name: string, sales: number }>, inv) => {
-    inv.items.forEach(item => {
-      if (!acc[item.id]) acc[item.id] = { name: item.name, sales: 0 };
-      acc[item.id].sales += item.quantity;
-    });
-    return acc;
-  }, {});
-
-  const topProducts = Object.values(productSales)
-    .sort((a, b) => b.sales - a.sales)
-    .slice(0, 5)
-    .map((p, i) => ({
-      ...p,
-      color: ['#10b981', '#3b82f6', '#f59e0b', '#ef4444', '#8b5cf6'][i % 5]
-    }));
-
-  return (
-    <div className="p-8 space-y-8 overflow-y-auto h-full">
-      {!isDataReady && <div role="status" className="p-3 rounded-xl bg-amber-500/10 text-amber-700">Đang đồng bộ chứng từ; doanh thu và số đơn hiện chưa được server xác nhận đầy đủ.</div>}
-      <div className="flex justify-between items-center">
-        <h2 className="text-2xl font-bold">Báo cáo doanh thu (Hôm nay)</h2>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-        {[
-          { label: 'Đang phục vụ', value: `${activeOrdersCount || 0} đơn`, trend: '', icon: Check, color: 'text-cyan-600 dark:text-cyan-500', isLive: true },
-          { label: 'Doanh thu hôm nay', value: `${Math.round(todayRevenue).toLocaleString('vi-VN', { maximumFractionDigits: 0 })}đ`, trend: '', icon: BarChart3, color: 'text-emerald-600 dark:text-emerald-500' },
-          { label: 'Đơn hàng hôm nay', value: todayOrders.toString(), trend: '', icon: UtensilsCrossed, color: 'text-blue-600 dark:text-blue-500' },
-        ].map((stat, i) => (
-          <div key={i} className="bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 p-6 rounded-2xl space-y-2 relative overflow-hidden">
-            {stat.isLive && activeOrdersCount > 0 && (
-              <div className="absolute top-0 right-0 p-4">
-                <span className="flex w-3 h-3">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-3 w-3 bg-cyan-500"></span>
-                </span>
-              </div>
-            )}
-            <div className="flex justify-between items-start">
-              <div className={cn("p-2 rounded-lg bg-black/5 dark:bg-white/5", stat.color)}>
-                <stat.icon className="w-5 h-5" />
-              </div>
-            </div>
-            <p className="text-gray-500 text-sm">{stat.label}</p>
-            <p className="text-2xl font-bold text-gray-900 dark:text-white">{stat.value}</p>
-          </div>
-        ))}
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-        <div className="bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 p-6 rounded-2xl space-y-6">
-          <h3 className="text-lg font-bold text-gray-900 dark:text-white">Biểu đồ doanh thu hôm nay (theo giờ)</h3>
-          <div className="h-80 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={chartData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#ffffff10" vertical={false} />
-                <XAxis dataKey="name" stroke="#6b7280" fontSize={12} tickLine={false} axisLine={false} />
-                <YAxis stroke="#6b7280" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(v) => v >= 1000000 ? `${(v / 1000000).toFixed(1)}M` : `${(v / 1000).toFixed(0)}K`} />
-                <Tooltip
-                  contentStyle={{ backgroundColor: '#1a1b1e', border: '1px solid #ffffff10', borderRadius: '12px', color: '#f3f4f6' }}
-                  itemStyle={{ color: '#10b981' }}
-                  formatter={(v: number) => [v.toLocaleString() + 'đ', 'Doanh thu']}
-                />
-                <Line type="monotone" dataKey="revenue" stroke="#10b981" strokeWidth={3} dot={{ r: 4, fill: '#10b981' }} activeDot={{ r: 6 }} />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        <div className="bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 p-6 rounded-2xl space-y-6">
-          <h3 className="text-lg font-bold text-gray-900 dark:text-white">Top 5 món bán chạy nhất hôm nay</h3>
-          <div className="h-80 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={topProducts} layout="vertical">
-                <XAxis type="number" hide />
-                <YAxis dataKey="name" type="category" stroke="#6b7280" fontSize={12} tickLine={false} axisLine={false} width={100} />
-                <Tooltip
-                  cursor={{ fill: '#ffffff05' }}
-                  contentStyle={{ backgroundColor: '#1a1b1e', border: '1px solid #ffffff10', borderRadius: '12px', color: '#f3f4f6' }}
-                  itemStyle={{ color: '#f3f4f6' }}
-                  formatter={(v: number) => [v.toLocaleString(), 'Số lượng']}
-                />
-                <Bar dataKey="sales" radius={[0, 4, 4, 0]} barSize={24}>
-                  {topProducts.map((entry, index) => (
-                    <Cell key={`cell-${index}`} fill={entry.color} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
 // --- Main App ---
 
 export default function App() {
@@ -2318,12 +2180,13 @@ export default function App() {
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
 
   const checkFeatureLimit = (feature: string, currentUsage: number): boolean => {
-    const currentPackageId = currentUser?.store?.subscription?.packageId || 'trial';
-    const currentPackage = packages.find(p => p.id === currentPackageId);
-    if (!currentPackage) return true; // If package not found, allow by default or maybe deny? Let's allow.
+    const currentPackage = resolveStorePackage(currentUser?.store, packages);
+    if (!currentPackage) return true;
 
     if (feature === 'maxUsers') {
-      const maxUsers = currentPackage.features?.maxUsers || 999;
+      const maxUsers = typeof currentPackage.features?.maxUsers === 'number'
+        ? currentPackage.features.maxUsers
+        : 999;
       if (currentUsage >= maxUsers) {
         setFeatureLimitMessage(`Gói hiện tại của bạn chỉ cho phép tạo tối đa ${maxUsers} nhân viên.`);
         return false;
@@ -2332,46 +2195,56 @@ export default function App() {
     return true;
   };
 
-  const refreshPackagesFromServer = (force = false) => {
+  const syncPackagesCache = useCallback((pkgs: any[]) => {
+    setPackages(pkgs);
     try {
-      if (!force) {
-        const cachedRaw = safeStorage.getItem('fnb_master_packages');
-        const cachedTs = Number(safeStorage.getItem('fnb_master_packages_ts') || 0);
-        const SIX_HOURS_MS = 6 * 3600 * 1000;
-        if (cachedRaw && cachedTs > 0 && Date.now() - cachedTs < SIX_HOURS_MS) {
-          const parsed = JSON.parse(cachedRaw);
-          if (Array.isArray(parsed) && parsed.length > 0) return;
-        }
-      }
+      safeStorage.setItem('fnb_master_packages', JSON.stringify(pkgs));
+      safeStorage.setItem('fnb_master_packages_ts', String(Date.now()));
     } catch { }
+  }, []);
 
-    getDocs(collection(db, 'packages')).then((snapshot) => {
-      const pkgs = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
-      if (pkgs.length > 0) {
-        setPackages(pkgs);
-        try {
-          safeStorage.setItem('fnb_master_packages', JSON.stringify(pkgs));
-          safeStorage.setItem('fnb_master_packages_ts', String(Date.now()));
-        } catch { }
-      }
-    }).catch((err) => {
-      console.warn('Lỗi tải gói dịch vụ:', err);
-    });
-  };
+  const refreshPackagesFromServer = useCallback(() => {
+    getDocsFromServer(collection(db, 'packages'))
+      .catch(() => getDocs(collection(db, 'packages')))
+      .then((snapshot) => {
+        const pkgs = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
+        if (pkgs.length > 0) {
+          syncPackagesCache(pkgs);
+        }
+      })
+      .catch((err) => {
+        console.warn('Lỗi tải gói dịch vụ:', err);
+      });
+  }, [syncPackagesCache]);
 
   useEffect(() => {
     // Tiền nạp engine máy in (html2canvas) vào RAM để lượt in đầu tiên không có độ trễ tải module
     PrinterService.preload();
-
-    // Tải gói dịch vụ kèm bộ nhớ đệm TTL 6 giờ (0 reads khi mở lại ứng dụng trong ngày)
-    refreshPackagesFromServer(false);
   }, []);
+
+  // Đồng bộ thời gian thực cấu hình gói dịch vụ (chỉ ~3 bản ghi toàn hệ thống):
+  // Đảm bảo mọi tích chọn Mở/Khóa Tab của Super Admin được áp dụng tức thì sang tất cả cửa hàng mà không bị kẹt cache cũ
+  useEffect(() => {
+    const unsubPkgs = onSnapshot(
+      collection(db, 'packages'),
+      (snapshot) => {
+        const pkgs = snapshot.docs.map(d => ({ ...d.data(), id: d.id }));
+        if (pkgs.length > 0) {
+          syncPackagesCache(pkgs);
+        }
+      },
+      (err) => {
+        console.warn('Lỗi lắng nghe gói dịch vụ:', err);
+      }
+    );
+    return () => unsubPkgs();
+  }, [currentUser?.id, currentUser?.storeId, syncPackagesCache]);
 
   useEffect(() => {
     if (showUpgradeModal) {
-      refreshPackagesFromServer(true);
+      refreshPackagesFromServer();
     }
-  }, [showUpgradeModal]);
+  }, [showUpgradeModal, refreshPackagesFromServer]);
 
   useEffect(() => {
     let disposed = false;
@@ -2427,7 +2300,7 @@ export default function App() {
 
     return () => unsub();
   }, [currentUser?.id]);
-  const [menu, setMenu] = useState<MenuItem[]>(INITIAL_MENU);
+  const [menu, setMenu] = useState<MenuItem[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [invoicesReady, setInvoicesReady] = useState(false);
@@ -2473,18 +2346,40 @@ export default function App() {
     };
   }, []);
 
+  const DEFAULT_KITCHEN_TEMPLATE = {
+    showTime: true,
+    showStaffName: true,
+    showStoreAddress: false,
+    showStorePhone: false,
+    showLogo: false,
+    showNote: true,
+    showCustomerInfo: false,
+    fontSize: 'large' as const
+  };
+
+  const DEFAULT_PAYMENT_TEMPLATE = {
+    showTime: true,
+    showStaffName: true,
+    showStoreAddress: true,
+    showStorePhone: true,
+    showLogo: true,
+    showNote: true,
+    showCustomerInfo: true,
+    fontSize: 'large' as const
+  };
+
   const [systemSettings, setSystemSettings] = useState<SystemSettings>({
     storeName: 'FNB Master POS',
     address: '',
     phone: '',
     logo: '',
     adminUsername: 'admin',
-    kitchenEnabled: true,
+    kitchenEnabled: false,
     kitchenBellEnabled: true,
-    vatPercent: 8,
+    vatPercent: 0,
     kitchenBillTemplate: 'Mẫu bill bếp mặc định',
     paymentBillTemplate: 'Mẫu bill thanh toán mặc định',
-    menuCategories: CATEGORIES,
+    menuCategories: ['Tất cả'],
     inventoryCategories: ['Nguyên liệu', 'Đồ uống', 'Khác'],
     cashCategories: ['Bán hàng', 'Tiền điện', 'Tiền nước', 'Tiền mặt bằng', 'Nhập hàng', 'Lương nhân viên', 'Khác'],
     customerTypes: [
@@ -2502,26 +2397,8 @@ export default function App() {
       paperSize: '80mm'
     }],
     silentPrinting: true,
-    kitchenTemplate: {
-      showTime: true,
-      showStaffName: true,
-      showStoreAddress: false,
-      showStorePhone: false,
-      showLogo: false,
-      showNote: true,
-      showCustomerInfo: false,
-      fontSize: 'medium'
-    },
-    paymentTemplate: {
-      showTime: true,
-      showStaffName: true,
-      showStoreAddress: true,
-      showStorePhone: true,
-      showLogo: true,
-      showNote: true,
-      showCustomerInfo: true,
-      fontSize: 'medium'
-    },
+    kitchenTemplate: DEFAULT_KITCHEN_TEMPLATE,
+    paymentTemplate: DEFAULT_PAYMENT_TEMPLATE,
     outOfStockAddOnIds: []
   });
 
@@ -2756,8 +2633,8 @@ export default function App() {
 
   const generatePrintContent = (data: PrintJobData, settings: SystemSettings): string => {
     const template = data.type === 'kitchen'
-      ? (settings.kitchenTemplate || { showTime: true, showStaffName: true, showStoreAddress: false, showStorePhone: false, showLogo: false, showNote: true, fontSize: 'medium' })
-      : (settings.paymentTemplate || { showTime: true, showStaffName: true, showStoreAddress: true, showStorePhone: true, showLogo: true, showNote: true, fontSize: 'medium' });
+      ? (settings.kitchenTemplate || DEFAULT_KITCHEN_TEMPLATE)
+      : (settings.paymentTemplate || DEFAULT_PAYMENT_TEMPLATE);
 
     const styles = `
       <style>
@@ -2894,7 +2771,29 @@ export default function App() {
     }
   };
 
-  const categories = systemSettings.menuCategories || CATEGORIES;
+  const categories = useMemo(() => {
+    const raw = Array.isArray(systemSettings.menuCategories) ? systemSettings.menuCategories : ['Tất cả'];
+    const result: string[] = ['Tất cả'];
+    const seen = new Set<string>(['tất cả']);
+    for (const cat of raw) {
+      const trimmed = String(cat || '').trim();
+      if (trimmed && !seen.has(trimmed.toLowerCase())) {
+        seen.add(trimmed.toLowerCase());
+        result.push(trimmed);
+      }
+    }
+    // Tự động khôi phục/hiển thị mọi nhóm món đang tồn tại trên món bán thực tế nếu settings chưa kịp đồng bộ
+    for (const item of menu) {
+      if (item.isInventory || item.type === 'goods') continue;
+      const trimmed = String(item.category || '').trim();
+      if (!trimmed || trimmed.toLowerCase() === 'nguyên liệu') continue;
+      if (!seen.has(trimmed.toLowerCase())) {
+        seen.add(trimmed.toLowerCase());
+        result.push(trimmed);
+      }
+    }
+    return result;
+  }, [systemSettings.menuCategories, menu]);
 
   const triggerPrint = async (data: PrintJobData): Promise<boolean> => {
     const jobId = data.id || `print_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -3167,15 +3066,46 @@ export default function App() {
     }
 
     // 3. Sync Tables (Trạng thái bàn & món ăn đang gọi)
+    const repairedTableIds = new Set<string>();
     const tablesQuery = query(collection(db, 'tables'), where('storeId', '==', storeId));
     const unsubTables = onSnapshot(tablesQuery, (snapshot) => {
-      const tablesData = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Table));
+      const legacyEmptyDocIds: string[] = [];
+      const tablesData = snapshot.docs.map(docSnap => {
+        const raw = docSnap.data();
+        const rawStatus = String(raw.status || '').trim();
+        const hasActiveOrders = Array.isArray(raw.orders) && raw.orders.some((o: any) => o && o.status !== 'paid');
+        const hasDraftItems = Array.isArray(raw.currentOrder) && raw.currentOrder.length > 0;
+        let normalizedStatus: Table['status'];
+        if (rawStatus === 'occupied' || rawStatus === 'reserved' || rawStatus === 'paying') {
+          normalizedStatus = rawStatus;
+        } else if (hasActiveOrders || hasDraftItems) {
+          normalizedStatus = 'occupied';
+        } else {
+          normalizedStatus = 'empty';
+          if (rawStatus !== 'empty' && !repairedTableIds.has(docSnap.id)) {
+            legacyEmptyDocIds.push(docSnap.id);
+          }
+        }
+        return { ...raw, id: docSnap.id, status: normalizedStatus } as Table;
+      });
       const sortedTables = tablesData.sort((a, b) => {
         const numA = parseInt(a.name.replace(/\D/g, '')) || 0;
         const numB = parseInt(b.name.replace(/\D/g, '')) || 0;
         return numA - numB;
       });
       setTables(sortedTables);
+
+      // Tự động chuẩn hóa vĩnh viễn các bàn khởi tạo kiểu cũ (VD: status: 'available' từ API cũ) về 'empty'
+      if (legacyEmptyDocIds.length > 0 && (currentUser.role === 'admin' || currentUser.role === 'manager')) {
+        legacyEmptyDocIds.forEach(id => repairedTableIds.add(id));
+        const repairBatch = writeBatch(db);
+        legacyEmptyDocIds.forEach(id => {
+          repairBatch.update(doc(db, 'tables', id), { status: 'empty' });
+        });
+        void repairBatch.commit().catch(err => {
+          console.warn('[Sync Tables] Không thể tự chuẩn hóa trạng thái bàn cũ:', err);
+        });
+      }
     }, (err) => {
       console.warn('[Sync Tables] Lỗi lắng nghe bàn:', err);
     });
@@ -3196,8 +3126,26 @@ export default function App() {
     const unsubSettings = onSnapshot(settingsQuery, { includeMetadataChanges: true }, (snapshot) => {
       if (!snapshot.empty) {
         settingsDocIdRef.current = snapshot.docs[0].id;
-        const settingsData = snapshot.docs[0].data() as SystemSettings;
-        setSystemSettings(prev => ({ ...prev, ...settingsData }));
+        const settingsData = snapshot.docs[0].data() as Partial<SystemSettings>;
+        setSystemSettings(prev => ({
+          ...prev,
+          ...settingsData,
+          kitchenEnabled: settingsData.kitchenEnabled ?? false,
+          vatPercent: typeof settingsData.vatPercent === 'number' ? settingsData.vatPercent : 0,
+          menuCategories: Array.isArray(settingsData.menuCategories)
+            ? (settingsData.menuCategories.includes('Tất cả') ? settingsData.menuCategories : ['Tất cả', ...settingsData.menuCategories])
+            : ['Tất cả'],
+          kitchenTemplate: {
+            ...DEFAULT_KITCHEN_TEMPLATE,
+            ...(settingsData.kitchenTemplate || {}),
+            fontSize: settingsData.kitchenTemplate?.fontSize || 'large'
+          },
+          paymentTemplate: {
+            ...DEFAULT_PAYMENT_TEMPLATE,
+            ...(settingsData.paymentTemplate || {}),
+            fontSize: settingsData.paymentTemplate?.fontSize || 'large'
+          }
+        }));
         if (!snapshot.metadata.fromCache) {
           serverSettingsOutIdsRef.current = settingsData.outOfStockAddOnIds || [];
           const currentCombined = [...inventoryMenuRef.current, ...dishesMenuRef.current];
@@ -3487,11 +3435,32 @@ export default function App() {
     return () => unsub();
   }, [currentUser?.storeId, view, customerViewLimit]);
 
+  const isAttendancePackageAllowed = checkStoreTabPermission('attendance', currentUser, packages);
+
+  // Tự động điều hướng nhân viên ra khỏi mục Tổng kết (đã gỡ khỏi nhân viên) hoặc mục Chấm công khi gói dịch vụ tắt Chấm công
+  useEffect(() => {
+    if (!currentUser) return;
+    const isStaffOnly = currentUser.role !== 'admin' && currentUser.role !== 'manager';
+    if (isStaffOnly && view === 'summary') {
+      setView(currentUser.role === 'kitchen' ? 'kitchen' : 'tables');
+      return;
+    }
+    if (!isAttendancePackageAllowed) {
+      if (showScanner) setShowScanner(false);
+      if (isStaffOnly && view === 'my_payroll') {
+        setView(currentUser.role === 'kitchen' ? 'kitchen' : 'tables');
+      }
+    }
+  }, [currentUser, view, isAttendancePackageAllowed, showScanner]);
+
   // DATE-BOUNDED REALTIME SYNC (Hôm nay theo múi giờ Việt Nam):
   // Đưa điều kiện ngày trực tiếp vào Firestore query
   // và tách riêng để khi qua nửa đêm chỉ effect này cập nhật, không reload menu/bàn!
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUser || !isAttendancePackageAllowed) {
+      setMyTodayAttendance([]);
+      return;
+    }
     const storeId = currentUser.storeId;
     const unsubs: (() => void)[] = [];
 
@@ -3530,16 +3499,33 @@ export default function App() {
     unsubs.push(() => { if (unsubMyAttendance) unsubMyAttendance(); });
 
     return () => { unsubs.forEach(u => u()); };
-  }, [currentUser?.storeId, currentUser?.id, currentUser?.role, currentBusinessDate]);
+  }, [currentUser?.storeId, currentUser?.id, currentUser?.role, currentBusinessDate, isAttendancePackageAllowed]);
 
   // Nguồn toàn ngày phục vụ đúng các màn hình đang dùng nó. Điểm danh/bàn/ca vẫn độc lập.
   // ON-DEMAND SYNC: Màn Doanh thu & Bán hàng chỉ tải hóa đơn hôm nay.
-  // Chỉ tải thêm phiếu thu chi khi người dùng thực sự mở màn Tổng kết (tiết kiệm reads phiếu thu chi cho màn Doanh thu).
-  const needsTodayInvoices = ['reports', 'summary', 'tax_report'].includes(view);
-  const needsTodayCash = view === 'summary';
-  const todayFinancialReady = (invoicesReady || invoices.length > 0)
-    && (!needsTodayCash || cashTransactionsReady || cashTransactions.length > 0 || invoicesReady)
-    && financialSourceKey === JSON.stringify([currentUser?.storeId, currentBusinessDate]);
+  // Chỉ tải thêm phiếu thu chi khi người dùng thực sự mở màn Tổng kết VÀ đang xem kỳ có chứa hôm nay + phân hệ cần sổ quỹ (tiết kiệm tối đa reads).
+  const [summaryTodayContext, setSummaryTodayContext] = useState<{ includesToday: boolean; tabNeedsCash: boolean }>({
+    includesToday: true,
+    tabNeedsCash: false
+  });
+  const handleSummaryTodayContextChange = useCallback((ctx: { includesToday: boolean; tabNeedsCash: boolean }) => {
+    setSummaryTodayContext(prev =>
+      prev.includesToday === ctx.includesToday && prev.tabNeedsCash === ctx.tabNeedsCash ? prev : ctx
+    );
+  }, []);
+  useEffect(() => {
+    if (view !== 'summary') {
+      setSummaryTodayContext(prev => (prev.includesToday && !prev.tabNeedsCash ? prev : { includesToday: true, tabNeedsCash: false }));
+    }
+  }, [view]);
+
+  const isStoreAdminOrManager = currentUser?.role === 'admin' || currentUser?.role === 'manager';
+  // Mục Bán Hàng (tax_report) đọc trực tiếp từ bản ghi tổng hợp năm (1 Read) nên KHÔNG cần mở listener tải toàn bộ hóa đơn chi tiết
+  const needsTodayInvoices = view === 'reports' || (isStoreAdminOrManager && view === 'summary' && summaryTodayContext.includesToday);
+  const needsTodayCash = isStoreAdminOrManager && view === 'summary' && summaryTodayContext.includesToday;
+  const isFinancialScopeCurrent = financialSourceKey === JSON.stringify([currentUser?.storeId, currentBusinessDate]);
+  const todayInvoicesReady = isFinancialScopeCurrent && invoicesReady;
+  const todayCashReady = isFinancialScopeCurrent && (!needsTodayCash || cashTransactionsReady);
 
   // 1. Listener hóa đơn hôm nay: phục vụ Doanh thu (reports), Bán hàng (tax_report), Tổng kết (summary)
   useEffect(() => {
@@ -3614,7 +3600,7 @@ export default function App() {
 
   // Complete source for payroll: scoped to the selected month without truncation.
   // ON-DEMAND SYNC: Chỉ mở listener khi vào "Lương của tôi" hoặc đang ở tab "Lương & Chấm công" trong Quản lý nhân viên (tiết kiệm 100% reads khi chỉ xem Tab Tài khoản)
-  const needsPayrollData = view === 'my_payroll' || (view === 'user_mgmt' && userMgmtTab === 'payroll');
+  const needsPayrollData = isAttendancePackageAllowed && (view === 'my_payroll' || (view === 'user_mgmt' && userMgmtTab === 'payroll'));
 
   useEffect(() => {
     if (!currentUser || !needsPayrollData) return;
@@ -3933,14 +3919,65 @@ export default function App() {
     }
   };
 
+  const persistSettingsCategories = async (patch: { menuCategories?: string[]; inventoryCategories?: string[] }) => {
+    setSystemSettings(prev => ({
+      ...prev,
+      ...(patch.menuCategories !== undefined ? { menuCategories: patch.menuCategories } : {}),
+      ...(patch.inventoryCategories !== undefined ? { inventoryCategories: patch.inventoryCategories } : {})
+    }));
+    if (!currentUser?.storeId) return;
+    try {
+      const sRef = await getSettingsDocRef(currentUser.storeId);
+      await setDoc(
+        sRef,
+        {
+          storeId: currentUser.storeId,
+          ...(patch.menuCategories !== undefined ? { menuCategories: patch.menuCategories } : {}),
+          ...(patch.inventoryCategories !== undefined ? { inventoryCategories: patch.inventoryCategories } : {})
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      console.error('Error persisting categories to settings:', err);
+    }
+  };
+
+  const handleSyncImportCategories = async (menuCats?: string[], invCats?: string[]) => {
+    const patch: { menuCategories?: string[]; inventoryCategories?: string[] } = {};
+    if (menuCats && menuCats.length > 0) {
+      patch.menuCategories = menuCats.includes('Tất cả') ? menuCats : ['Tất cả', ...menuCats];
+    }
+    if (invCats && invCats.length > 0) {
+      patch.inventoryCategories = invCats;
+    }
+    if (Object.keys(patch).length > 0) {
+      await persistSettingsCategories(patch);
+    }
+  };
+
+  const handleSaveTaxBusinessInfo = async (info: TaxBusinessInfo) => {
+    setSystemSettings(prev => ({ ...prev, taxBusinessInfo: info }));
+    if (!currentUser?.storeId) return;
+    const sRef = await getSettingsDocRef(currentUser.storeId);
+    await setDoc(
+      sRef,
+      {
+        storeId: currentUser.storeId,
+        taxBusinessInfo: info
+      },
+      { merge: true }
+    );
+  };
+
   const handleDeleteCategory = (cat: string) => {
     setConfirmDialog({
       message: `Bạn có chắc chắn muốn xóa nhóm "${cat}"? Tất cả các món ăn và nguyên liệu trong nhóm này cũng sẽ bị xóa.`,
       onConfirm: async () => {
-        const currentCats = systemSettings.menuCategories || CATEGORIES;
+        const currentCats = categories;
         const newCats = currentCats.filter(c => c !== cat);
-        await handleUpdateSettings({ ...systemSettings, menuCategories: newCats });
+        dishesMenuRef.current = dishesMenuRef.current.filter(item => item.category !== cat);
         setMenu(prev => prev.filter(item => item.category !== cat));
+        await persistSettingsCategories({ menuCategories: newCats });
 
         const itemsToDelete = menu.filter(item => item.category === cat);
         for (const item of itemsToDelete) {
@@ -3953,17 +3990,29 @@ export default function App() {
   };
 
   const handleAddCategory = (cat: string) => {
-    const currentCats = systemSettings.menuCategories || CATEGORIES;
-    handleUpdateSettings({ ...systemSettings, menuCategories: [...currentCats, cat] });
+    const trimmed = cat.trim();
+    if (!trimmed) return;
+    setSystemSettings(prev => {
+      const currentCats = Array.isArray(prev.menuCategories) && prev.menuCategories.length > 0 ? prev.menuCategories : ['Tất cả'];
+      if (currentCats.some(c => c.toLowerCase() === trimmed.toLowerCase())) return prev;
+      const nextCats = [...currentCats, trimmed];
+      if (currentUser?.storeId) {
+        void getSettingsDocRef(currentUser.storeId).then(sRef =>
+          setDoc(sRef, { storeId: currentUser.storeId, menuCategories: nextCats }, { merge: true })
+        ).catch(console.error);
+      }
+      return { ...prev, menuCategories: nextCats };
+    });
   };
 
   const handleRenameCategory = async (oldName: string, newName: string) => {
     const trimmedNew = newName.trim();
     if (!trimmedNew || oldName === trimmedNew) return;
 
-    const currentCats = systemSettings.menuCategories || CATEGORIES;
+    const currentCats = categories;
     const newCats = currentCats.map(c => c === oldName ? trimmedNew : c);
-    await handleUpdateSettings({ ...systemSettings, menuCategories: newCats });
+    dishesMenuRef.current = dishesMenuRef.current.map(item => item.category === oldName ? { ...item, category: trimmedNew } : item);
+    await persistSettingsCategories({ menuCategories: newCats });
 
     const affectedItems = menu.filter(item => item.category === oldName);
     if (affectedItems.length > 0) {
@@ -3985,8 +4034,9 @@ export default function App() {
       onConfirm: async () => {
         const currentCats = systemSettings.inventoryCategories || ['Nguyên liệu', 'Đồ uống', 'Khác'];
         const newCats = currentCats.filter(c => c !== cat);
-        await handleUpdateSettings({ ...systemSettings, inventoryCategories: newCats });
+        inventoryMenuRef.current = inventoryMenuRef.current.filter(item => item.category !== cat);
         setMenu(prev => prev.filter(item => !(item.category === cat && (item.isInventory || item.type === 'goods'))));
+        await persistSettingsCategories({ inventoryCategories: newCats });
 
         const itemsToDelete = menu.filter(item => item.category === cat && (item.isInventory || item.type === 'goods'));
         for (const item of itemsToDelete) {
@@ -3999,8 +4049,19 @@ export default function App() {
   };
 
   const handleAddInventoryCategory = (cat: string) => {
-    const currentCats = systemSettings.inventoryCategories || ['Nguyên liệu', 'Đồ uống', 'Khác'];
-    handleUpdateSettings({ ...systemSettings, inventoryCategories: [...currentCats, cat] });
+    const trimmed = cat.trim();
+    if (!trimmed) return;
+    setSystemSettings(prev => {
+      const currentCats = prev.inventoryCategories || ['Nguyên liệu', 'Đồ uống', 'Khác'];
+      if (currentCats.some(c => c.toLowerCase() === trimmed.toLowerCase())) return prev;
+      const nextCats = [...currentCats, trimmed];
+      if (currentUser?.storeId) {
+        void getSettingsDocRef(currentUser.storeId).then(sRef =>
+          setDoc(sRef, { storeId: currentUser.storeId, inventoryCategories: nextCats }, { merge: true })
+        ).catch(console.error);
+      }
+      return { ...prev, inventoryCategories: nextCats };
+    });
   };
 
   const handleRenameInventoryCategory = async (oldName: string, newName: string) => {
@@ -4009,7 +4070,8 @@ export default function App() {
 
     const currentCats = systemSettings.inventoryCategories || ['Nguyên liệu', 'Đồ uống', 'Khác'];
     const newCats = currentCats.map(c => c === oldName ? trimmedNew : c);
-    await handleUpdateSettings({ ...systemSettings, inventoryCategories: newCats });
+    inventoryMenuRef.current = inventoryMenuRef.current.map(item => item.category === oldName ? { ...item, category: trimmedNew } : item);
+    await persistSettingsCategories({ inventoryCategories: newCats });
 
     const affectedItems = menu.filter(item => item.category === oldName && (item.isInventory || item.type === 'goods'));
     if (affectedItems.length > 0) {
@@ -4492,6 +4554,18 @@ export default function App() {
           updatedAt: invoiceNowIso
         }, { merge: true });
 
+        // 2e-bis. Đồng bộ nguyên tử vào bản ghi tổng năm phục vụ Sổ Bán Hàng (1 Read/năm)
+        const vnYearNum = parseInt(vnBusinessDate.slice(0, 4), 10);
+        const yearlyTaxStatsRef = doc(db, 'daily_stats', getYearlyTaxDocId(currentUser.storeId, vnYearNum));
+        txn.set(yearlyTaxStatsRef, {
+          storeId: currentUser.storeId,
+          recordType: 'yearly_tax_summary',
+          summaryYear: vnYearNum,
+          dailyRevenues: { [vnBusinessDate]: increment(total) },
+          dailyInvoiceCounts: { [vnBusinessDate]: increment(1) },
+          updatedAt: invoiceNowIso
+        }, { merge: true });
+
         // 2f. Cập nhật Ca làm việc bằng Atomic Increment
         if (activeShift) {
           const isCash = paymentMethod === 'cash';
@@ -4551,6 +4625,7 @@ export default function App() {
         return false;
       }
       paymentWasCommitted = true;
+      applyLocalYearlyTaxDelta(currentUser.storeId, vnBusinessDate, total, 1);
 
       // Cập nhật trạng thái hết hàng của topping nếu tồn kho chuyển từ > 0 sang <= 0
       if (itemsBecomingOut.length > 0) {
@@ -5191,7 +5266,7 @@ export default function App() {
     return (
       <>
         <UpdateChecker />
-        <SuperAdminView onLogout={handleLogout} />
+        <SuperAdminView onLogout={handleLogout} onPackagesUpdated={syncPackagesCache} />
       </>
     );
   }
@@ -5379,7 +5454,7 @@ export default function App() {
                     }}
                     onDeleteTable={handleDeleteTable}
                     onEditTable={setEditingTable}
-                    kitchenEnabled={systemSettings.kitchenEnabled !== false}
+                    kitchenEnabled={checkStoreTabPermission('kitchen', currentUser, packages) && Boolean(systemSettings.kitchenEnabled)}
                   />
                 </div>
               )}
@@ -5387,7 +5462,15 @@ export default function App() {
                 !checkStoreTabPermission('reports', currentUser, packages) ? (
                   <LockedTabView title="Doanh Thu" onUpgrade={() => setShowUpgradeModal(true)} />
                 ) : (
-                  <ReportsView isDataReady={todayFinancialReady} invoices={invoices} activeOrdersCount={activeOrdersCount} businessDate={currentBusinessDate} />
+                  <ReportsView
+                    isDataReady={todayInvoicesReady}
+                    invoices={invoices}
+                    activeOrdersCount={activeOrdersCount}
+                    businessDate={currentBusinessDate}
+                    currentUser={currentUser}
+                    onPrint={triggerPrint}
+                    onDeleteInvoice={handleDeleteInvoice}
+                  />
                 )
               )}
               {view === 'kitchen' && (
@@ -5399,7 +5482,7 @@ export default function App() {
                     onUpdateTableOrders={handleUpdateTableOrders}
                     onPrint={triggerPrint}
                     currentUser={currentUser}
-                    kitchenEnabled={systemSettings.kitchenEnabled !== false}
+                    kitchenEnabled={Boolean(systemSettings.kitchenEnabled)}
                     onToggleKitchenEnabled={handleToggleKitchenEnabled}
                   />
                 )
@@ -5428,9 +5511,9 @@ export default function App() {
                   <LockedTabView title="Bán Hàng" onUpgrade={() => setShowUpgradeModal(true)} />
                 ) : (
                   <TaxReportView
-                    invoices={invoices}
-                    isInvoicesReady={todayFinancialReady}
                     currentUser={currentUser}
+                    settings={systemSettings}
+                    onSaveTaxBusinessInfo={handleSaveTaxBusinessInfo}
                     onPrint={triggerPrint}
                   />
                 )
@@ -5442,8 +5525,10 @@ export default function App() {
                   <ErrorBoundary fallbackTitle="Không thể tải mục Tổng kết">
                     <SummaryView
                       invoices={invoices}
-                      isInvoicesReady={todayFinancialReady}
+                      isInvoicesReady={todayInvoicesReady}
+                      isCashReady={todayCashReady}
                       todaySourceEnabled={!['kitchen', 'order'].includes(currentUser.role)}
+                      onTodayContextChange={handleSummaryTodayContextChange}
                       inventoryLogs={inventoryLogs}
                       cashTransactions={cashTransactions}
                       payrollRecords={payrollRecords}
@@ -5528,11 +5613,12 @@ export default function App() {
                   onAddCategory={handleAddCategory}
                   onDeleteCategory={handleDeleteCategory}
                   onRenameCategory={handleRenameCategory}
-                  onUpdateCategories={(cats) => handleUpdateSettings({ ...systemSettings, menuCategories: cats })}
+                  onUpdateCategories={(cats) => persistSettingsCategories({ menuCategories: cats })}
                   onAddInventoryCategory={handleAddInventoryCategory}
                   onDeleteInventoryCategory={handleDeleteInventoryCategory}
                   onRenameInventoryCategory={handleRenameInventoryCategory}
-                  onUpdateInventoryCategories={(cats) => handleUpdateSettings({ ...systemSettings, inventoryCategories: cats })}
+                  onUpdateInventoryCategories={(cats) => persistSettingsCategories({ inventoryCategories: cats })}
+                  onSyncImportCategories={handleSyncImportCategories}
                 />
               )}
               {view === 'user_mgmt' && (
@@ -6462,8 +6548,7 @@ const Header = ({
   };
 
   const store = currentUser?.store;
-  const currentPackageId = store?.subscription?.packageId || 'trial';
-  const currentPackage = packages.find(p => p.id === currentPackageId) || { name: 'Gói Dùng Thử', features: { maxUsers: 'Không giới hạn' } };
+  const currentPackage: any = resolveStorePackage(store, packages) || { name: 'Gói Dùng Thử', features: { maxUsers: 'Không giới hạn' } };
 
   return (
     <header className="h-[calc(4rem+env(safe-area-inset-top))] md:h-[calc(5rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] border-b border-black/5 dark:border-white/5 flex items-center justify-between px-4 md:px-8 bg-gray-50 dark:bg-[#0a0a0a]/80 backdrop-blur-md z-10 shrink-0">
@@ -6494,7 +6579,7 @@ const Header = ({
                   <ul className="text-sm text-gray-600 dark:text-gray-400 space-y-1">
                     <li>• Cửa hàng: <span className="font-semibold text-gray-900 dark:text-white">{store?.name || '---'}</span></li>
                     <li>• Gói hiện tại: <span className="font-bold text-emerald-600 dark:text-emerald-400">{currentPackage.name}</span></li>
-                    <li>• Tối đa: <span className="font-medium text-gray-900 dark:text-white">{currentPackage.features?.maxUsers || 'Không giới hạn'} nhân viên</span></li>
+                    <li>• Tối đa: <span className="font-medium text-gray-900 dark:text-white">{currentPackage.features?.maxUsers ?? 'Không giới hạn'} nhân viên</span></li>
                     {store?.subscription?.validUntil && (
                       <li>• Hết hạn: <span className="font-medium text-gray-900 dark:text-white">{format(new Date(store.subscription.validUntil), 'dd/MM/yyyy')}</span></li>
                     )}

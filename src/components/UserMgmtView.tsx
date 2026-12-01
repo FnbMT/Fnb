@@ -1191,21 +1191,33 @@ export const UserMgmtView = ({
                     </div>
                   )}
 
-                  <div className="mt-4 flex items-center justify-between p-4 bg-emerald-500/10 rounded-xl border border-emerald-500/20">
-                    <div>
-                      <h4 className="font-bold text-gray-900 dark:text-white">Yêu cầu chấm công</h4>
-                      <p className="text-xs text-gray-500">Bắt buộc quét mã QR khi vào ca và đóng ca</p>
+                  {isAttendanceUnlocked ? (
+                    <div className="mt-4 flex items-center justify-between p-4 bg-emerald-500/10 rounded-xl border border-emerald-500/20">
+                      <div>
+                        <h4 className="font-bold text-gray-900 dark:text-white">Yêu cầu chấm công</h4>
+                        <p className="text-xs text-gray-500">Bắt buộc quét mã QR khi vào ca và đóng ca</p>
+                      </div>
+                      <label className="relative inline-flex items-center cursor-pointer">
+                        <input 
+                          type="checkbox" 
+                          className="sr-only peer"
+                          checked={newUser.requiresAttendance || false}
+                          onChange={(e) => setNewUser({...newUser, requiresAttendance: e.target.checked})}
+                        />
+                        <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-emerald-500"></div>
+                      </label>
                     </div>
-                    <label className="relative inline-flex items-center cursor-pointer">
-                      <input 
-                        type="checkbox" 
-                        className="sr-only peer"
-                        checked={newUser.requiresAttendance || false}
-                        onChange={(e) => setNewUser({...newUser, requiresAttendance: e.target.checked})}
-                      />
-                      <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-emerald-500"></div>
-                    </label>
-                  </div>
+                  ) : (
+                    <div className="mt-4 flex items-center justify-between p-4 bg-black/5 dark:bg-white/5 rounded-xl border border-black/10 dark:border-white/10 opacity-70">
+                      <div>
+                        <h4 className="font-bold text-gray-600 dark:text-gray-400 text-sm flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-amber-500" />
+                          <span>Yêu cầu chấm công QR (Đã tắt theo gói dịch vụ)</span>
+                        </h4>
+                        <p className="text-xs text-gray-500 mt-0.5">Nhân viên thuộc gói hiện tại không cần chấm công khi mở/đóng ca.</p>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="mt-4">
                     <div className="flex items-center justify-between mb-2">

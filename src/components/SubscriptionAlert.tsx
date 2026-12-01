@@ -78,7 +78,8 @@ export const SubscriptionModal = ({
       setPackages(validPkgs);
       if (validPkgs.length > 0) {
         setSelectedPackage(prev => {
-          if (prev && validPkgs.some(p => p.id === prev.id)) return prev;
+          const refreshedPrev = prev ? validPkgs.find(p => p.id === prev.id) : undefined;
+          if (refreshedPrev) return refreshedPrev;
           const currentPkgMatch = validPkgs.find(p => p.id === store?.subscription?.packageId);
           const defaultPkg = currentPkgMatch || validPkgs[0];
           const initialDuration = defaultPkg.pricing && defaultPkg.pricing.length > 0 

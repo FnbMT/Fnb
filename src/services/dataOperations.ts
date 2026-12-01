@@ -47,6 +47,7 @@ import {
   computeAttendanceFingerprint,
 } from "../utils/dataIntegrity";
 import { getVietnamBusinessDate, getVietnamYesterdayDate, getVietnamEndOfDayIso } from "../utils/firestoreDateHelper";
+import { getYearlyTaxDocId, applyLocalYearlyTaxDelta } from "../utils/taxStatsHelper";
 import {
   fetchStoreRows,
   fetchMatchingStoreRows,
@@ -391,7 +392,7 @@ export async function moveTablesAtomic(
     const target = targetSnap.data() as Table;
     if (
       transfer &&
-      (target.status !== "empty" ||
+      ((target.status !== "empty" && (target.status as string) !== "available") ||
         target.orders?.length ||
         target.currentOrder?.length)
     )
@@ -720,7 +721,7 @@ export async function cancelInvoiceAtomic(
     )
   ).filter((c) => c.change < 0);
   const auditRef = doc(db, "cancelled_invoices", `cancel_${invoiceId}`);
-  return runTransaction(db, async (txn) => {
+  const result = await runTransaction(db, async (txn) => {
     const snap = await txn.get(invoiceRef);
     if (!snap.exists()) {
       const audit = await txn.get(auditRef);
@@ -738,8 +739,11 @@ export async function cancelInvoiceAtomic(
     const invoice = snap.data() as Invoice;
     owns(invoice, user.storeId);
     const day = businessDateOf(invoice),
+      yearNum = Number(day.slice(0, 4)),
       statsRef = doc(db, "daily_stats", `${user.storeId}_${day}`),
-      statsSnap = await txn.get(statsRef);
+      yearlyTaxRef = doc(db, "daily_stats", getYearlyTaxDocId(user.storeId, yearNum)),
+      statsSnap = await txn.get(statsRef),
+      yearlyTaxSnap = await txn.get(yearlyTaxRef);
     const invoiceWithId = { ...invoice, id: invoiceId };
     const receipts: { ref: DocumentReference; data: CashTransaction; manual: boolean }[] = [];
     for (const receiptId of receiptIds) {
@@ -870,6 +874,27 @@ export async function cancelInvoiceAtomic(
         : common,
       { merge: true }
     );
+    if (yearlyTaxSnap.exists()) {
+      const yData = yearlyTaxSnap.data() as any;
+      const prevRev = Number(yData?.dailyRevenues?.[day] || 0);
+      const prevCnt = Number(yData?.dailyInvoiceCounts?.[day] || 0);
+      if (canSubtract || prevRev >= invoice.total) {
+        const nextRev = Math.max(0, prevRev - invoice.total);
+        const nextCnt = Math.max(0, prevCnt - 1);
+        txn.set(
+          yearlyTaxRef,
+          {
+            storeId: user.storeId,
+            recordType: "yearly_tax_summary",
+            summaryYear: yearNum,
+            dailyRevenues: { [day]: nextRev > 0 ? nextRev : deleteField() },
+            dailyInvoiceCounts: { [day]: nextCnt > 0 ? nextCnt : deleteField() },
+            updatedAt: now,
+          },
+          { merge: true }
+        );
+      }
+    }
     txn.delete(matchedReceipt.ref);
     if (shiftRef && shift?.exists()) {
       const s = shift.data() as Shift;
@@ -922,8 +947,14 @@ export async function cancelInvoiceAtomic(
       legacyStockUnknown: Boolean(legacyStockUnknown),
       receiptId: matchedReceipt.data.id,
       restoredStock: restoredStockUpdates,
+      cancelledDay: day,
+      cancelledTotal: invoice.total,
     };
   });
+  if (result.deleted && (result as any).cancelledDay) {
+    applyLocalYearlyTaxDelta(user.storeId, (result as any).cancelledDay, -((result as any).cancelledTotal || 0), -1);
+  }
+  return result;
 }
 
 export async function openShiftAtomic(user: User, startCash: number): Promise<void> {

@@ -1,399 +1,440 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
-import { FileText, Printer, Save, Loader2, AlertCircle, RefreshCw, CheckCircle2 } from 'lucide-react';
-import { Invoice, User, DailyStats, CashTransaction } from '../types';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import { FileText, Printer, Save, Loader2, RefreshCw, CheckCircle2, Calendar } from 'lucide-react';
+import { Invoice, User, SystemSettings, TaxBusinessInfo } from '../types';
 import { cn } from '../lib/utils';
-import { format, parseISO, isSameDay, startOfMonth, endOfMonth, eachDayOfInterval, isSameMonth, isSameYear } from 'date-fns';
-import { db } from '../lib/firebase';
-import { collection, query, where, doc, getDocFromServer, runTransaction } from 'firebase/firestore';
-import { getVietnamBusinessDate, getVietnamDayBoundariesIso } from '../utils/firestoreDateHelper';
-import { dailyStatsFromSources, reconcileDay, RECEIPT_RECONCILIATION_VERSION } from '../utils/dataIntegrity';
-import { subscribeDateRange } from '../utils/completeDataSource';
-import { subscribeSharedQuery } from '../utils/sharedFirestoreQuery';
-import { reconcileStoreDaysBatch } from '../services/reportReconciliation';
+import { format, parseISO, endOfMonth, eachDayOfInterval, subDays } from 'date-fns';
+import { getVietnamBusinessDate } from '../utils/firestoreDateHelper';
+import {
+  YearlyTaxSummaryData,
+  getCachedYearlyTaxSummary,
+  loadYearlyTaxSummary,
+  rebuildTaxRangeFromInvoices,
+  subscribeTaxSummaryCache,
+} from '../utils/taxStatsHelper';
 
-// Bộ nhớ đệm ngoài component để bảo toàn cả daily_stats lẫn hóa đơn fallback và phạm vi ngày đã phủ khi rời/quay lại tab
-interface TaxYearCache {
-  stats: DailyStats[];
-  statsMap: Map<string, DailyStats>;
-  invoices: Invoice[];
-  invoicesByDay: Map<string, Invoice[]>;
-  coveredDays: Set<string>; // Tập các ngày đã xác nhận (đã có stats hoặc đã tải hóa đơn đối soát)
-  confirmedZeroDays: Set<string>; // Tập các ngày đã xác nhận không có hoạt động/hóa đơn nào
-  timestamp: number;
-}
-
-const taxStatsCache = new Map<string, TaxYearCache>();
-
-// Gom các ngày rời rạc thành các khoảng liên tục để tối ưu query, tránh query từng ngày lẻ tẻ
-function groupContiguousDays(dates: string[]): { start: string; end: string }[] {
-  if (dates.length === 0) return [];
-  const sorted = [...new Set(dates)].sort();
-  const ranges: { start: string; end: string }[] = [];
-  let currentStart = sorted[0];
-  let currentEnd = sorted[0];
-
-  for (let i = 1; i < sorted.length; i++) {
-    const prev = parseISO(currentEnd);
-    const curr = parseISO(sorted[i]);
-    const diffDays = Math.round((curr.getTime() - prev.getTime()) / (24 * 3600 * 1000));
-    if (diffDays === 1) {
-      currentEnd = sorted[i];
-    } else {
-      ranges.push({ start: currentStart, end: currentEnd });
-      currentStart = sorted[i];
-      currentEnd = sorted[i];
-    }
-  }
-  ranges.push({ start: currentStart, end: currentEnd });
-  return ranges;
-}
-
-
-
-export const TaxReportView = ({ invoices, isInvoicesReady = true, currentUser, onPrint }: {
-  invoices: Invoice[];
+export const TaxReportView = ({
+  currentUser,
+  settings,
+  onSaveTaxBusinessInfo,
+}: {
+  invoices?: Invoice[];
   isInvoicesReady?: boolean;
   currentUser: User | null;
-  onPrint: (data: any) => void;
+  settings?: SystemSettings;
+  onSaveTaxBusinessInfo?: (info: TaxBusinessInfo) => Promise<void> | void;
+  onPrint?: (data: any) => void;
 }) => {
-  const [taxRevenueType, setTaxRevenueType] = useState<'under_1b' | 'over_1b'>('under_1b');
+  const storeId = currentUser?.storeId || '';
   const todayVn = getVietnamBusinessDate();
-  const [selectedYear, setSelectedYear] = useState(() => parseInt(todayVn.slice(0, 4), 10));
-  const [fromDate, setFromDate] = useState(() => `${todayVn.slice(0, 7)}-01`);
-  const [toDate, setToDate] = useState(() => todayVn);
-  const [summaryViewMode, setSummaryViewMode] = useState<'quarter' | 'half' | 'year'>('quarter');
-  
-  // Dữ liệu thống kê ngày (daily_stats) và hóa đơn fallback
-  const [dailyStats, setDailyStats] = useState<DailyStats[]>([]);
-  const [yearInvoices, setYearInvoices] = useState<Invoice[]>([]);
-  const [coveredDays, setCoveredDays] = useState<Set<string>>(new Set());
-  const [confirmedZeroDays, setConfirmedZeroDays] = useState<Set<string>>(new Set());
-  const [isLoadingYear, setIsLoadingYear] = useState(false);
-  const [loadingStatusText, setLoadingStatusText] = useState('');
-  const activeRequestId = useRef(0);
+  const currentYear = parseInt(todayVn.slice(0, 4), 10);
 
-  const [refreshKey, setRefreshKey] = useState(0);
-  const [taxDataReady, setTaxDataReady] = useState(false);
-  const [taxError, setTaxError] = useState('');
-  const [isReconciling, setIsReconciling] = useState(false);
-  const [reconcileResult, setReconcileResult] = useState<{ saved: number; skipped: string[] } | null>(null);
+  const [taxRevenueType, setTaxRevenueType] = useState<'under_1b' | 'over_1b'>('under_1b');
+  const [selectedYear, setSelectedYear] = useState<number>(currentYear);
+  // Mặc định mở sẵn ngày hôm nay để chủ quán in sổ cuối ngày trong 1 chạm, kèm các nút chọn nhanh Tháng/Quý
+  const [fromDate, setFromDate] = useState<string>(() => todayVn);
+  const [toDate, setToDate] = useState<string>(() => todayVn);
+  const [summaryViewMode, setSummaryViewMode] = useState<'quarter' | 'month' | 'half' | 'year'>('quarter');
 
-  const reconcileDays = useCallback(async (daysToReconcile: string[]) => {
-    const pastDays = [...new Set(daysToReconcile)].filter(day => day < todayVn).sort();
-    if (!currentUser?.storeId || !pastDays.length || isReconciling) return;
-    setIsReconciling(true);
-    setLoadingStatusText(`Đang đối soát dữ liệu ${pastDays.length} ngày từ máy chủ...`);
-    try {
-      const storeId = currentUser.storeId;
-      const { saved, skipped } = await reconcileStoreDaysBatch(storeId, pastDays, todayVn, setLoadingStatusText);
-      setReconcileResult({ saved, skipped });
-      setRefreshKey(v => v + 1);
-    } catch (err) {
-      console.error('Lỗi đối soát ngày thuế:', err);
-      alert(err instanceof Error ? err.message : 'Có lỗi khi đối soát dữ liệu.');
-    } finally {
-      setIsReconciling(false);
-      setLoadingStatusText('');
-    }
-  }, [currentUser?.storeId, isReconciling, todayVn]);
-
-  useEffect(() => {
-    setTaxDataReady(false); setTaxError(''); setIsLoadingYear(true);
-    setLoadingStatusText('Đang xác nhận dữ liệu thống kê...');
-    setDailyStats([]); setYearInvoices([]); setCoveredDays(new Set()); setConfirmedZeroDays(new Set());
-    if (!currentUser?.storeId) { setIsLoadingYear(false); return; }
-    const storeId = currentUser.storeId;
-    const first = `${selectedYear}-01-01`, last = `${selectedYear}-12-31`;
-    const dates = eachDayOfInterval({ start: parseISO(first), end: parseISO(last) }).map(day => format(day, 'yyyy-MM-dd')).filter(day => day <= todayVn);
-    let disposed = false, serverConfirmed = false, statsFailed = false;
-    let serverRows: DailyStats[] = [];
-    const ranges = new Map<string, { start: string; end: string; dates: string[]; rows: Invoice[]; confirmed: boolean; stop: () => void }>();
-    const validStat = (stat: DailyStats | undefined) => Boolean(stat
-      && Number.isFinite(stat.totalRevenue) && stat.totalRevenue >= 0
-      && Number.isFinite(stat.invoiceCount) && stat.invoiceCount >= 0);
-    const publish = () => {
-      if (disposed) return;
-      const byDate = new Map(serverRows.map(stat => [stat.date, stat]));
-      const covered = new Set<string>(), zeroDays = new Set<string>();
-      if (serverConfirmed && !statsFailed) for (const day of dates) {
-        const stat = byDate.get(day);
-        if (day !== todayVn && validStat(stat)) { covered.add(day); if (stat!.totalRevenue === 0 && stat!.invoiceCount === 0) zeroDays.add(day); }
-      }
-      const invoicesById = new Map<string, Invoice>();
-      try {
-        for (const range of ranges.values()) {
-          const active = range.rows.filter(invoice => invoice.status !== 'cancelled');
-          active.forEach(invoice => invoicesById.set(invoice.id, invoice));
-          // Đây là tổng doanh thu trong bộ nhớ, không phải ghi daily_stats tài chính.
-          const computed = dailyStatsFromSources(storeId, range.dates, active, [], false);
-          for (const stat of computed) {
-            if (covered.has(stat.date)) continue;
-            byDate.set(stat.date, stat);
-            if (range.confirmed) {
-              covered.add(stat.date);
-              if (stat.invoiceCount === 0 && stat.totalRevenue === 0) zeroDays.add(stat.date);
-            }
-          }
-        }
-        const ready = dates.every(day => covered.has(day));
-        setDailyStats([...byDate.values()].filter(stat => dates.includes(stat.date)).sort((a, b) => a.date.localeCompare(b.date)));
-        setYearInvoices([...invoicesById.values()]); setCoveredDays(covered); setConfirmedZeroDays(zeroDays);
-        setTaxDataReady(ready); setIsLoadingYear(!ready);
-        setLoadingStatusText(ready ? '' : 'Đang tải các ngày chưa có tổng hợp đầy đủ...');
-        if (ready) setTaxError('');
-      } catch (error) {
-        setTaxDataReady(false); setIsLoadingYear(false);
-        setTaxError(error instanceof Error ? error.message : 'Chứng từ chưa hợp lệ.');
-      }
-    };
-    const updatePlan = () => {
-      if (disposed) return;
-      const byDate = new Map(serverRows.map(stat => [stat.date, stat]));
-      const missing = dates.filter(day => {
-        // Chỉ tải hóa đơn bù cho những ngày nằm trong khoảng ngày người dùng đang xem [fromDate, toDate]
-        if (day < fromDate || day > toDate) return false;
-        if (day === todayVn) return false;
-        return statsFailed || !validStat(byDate.get(day));
-      });
-      // Tách hôm nay để dùng chung đúng query toàn ngày với App; không đọc chồng
-      // hôm nay trong cả một range lịch sử rồi lại đọc riêng ở màn Doanh thu.
-      const planned = groupContiguousDays(missing.filter(day => day !== todayVn));
-      if (missing.includes(todayVn)) planned.push({ start: todayVn, end: todayVn });
-      const wanted = new Set(planned.map(range => range.start + ':' + range.end));
-      for (const [key, range] of ranges) if (!wanted.has(key)) { range.stop(); ranges.delete(key); }
-      for (const plan of planned) {
-        const key = plan.start + ':' + plan.end;
-        if (ranges.has(key)) continue;
-        const record = { ...plan, dates: dates.filter(day => day >= plan.start && day <= plan.end), rows: [] as Invoice[], confirmed: false, stop: () => {} };
-        ranges.set(key, record);
-        record.stop = subscribeDateRange<Invoice>('invoices', storeId, plan.start, plan.end, (rows, confirmed) => {
-          if (disposed) return;
-          record.rows = rows; record.confirmed = confirmed; publish();
-        }, error => {
-          if (disposed) return;
-          record.confirmed = false; publish(); setTaxDataReady(false); setIsLoadingYear(false); setTaxError(error.message);
-        });
-      }
-      publish();
-    };
-    const statsQuery = query(collection(db, 'daily_stats'), where('storeId', '==', storeId), where('year', '==', selectedYear));
-    const stopStats = subscribeSharedQuery(statsQuery, snapshot => {
-      if (disposed) return;
-      serverRows = snapshot.docs.map(d => ({ ...d.data(), id: d.id } as DailyStats));
-      serverConfirmed = !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites;
-      if (serverConfirmed) updatePlan(); else publish();
-    }, error => {
-      if (disposed) return;
-      console.warn('Không thể xác nhận tổng hợp năm, đọc nguồn hóa đơn:', error);
-      serverConfirmed = false; statsFailed = true; updatePlan();
-    });
-    return () => { disposed = true; stopStats(); ranges.forEach(range => range.stop()); ranges.clear(); };
-  }, [currentUser?.storeId, selectedYear, refreshKey, todayVn, fromDate, toDate]);
-  const effectiveInvoices = useMemo(() => {
-    const map = new Map<string, Invoice>();
-    (yearInvoices || []).forEach(i => map.set(i.id, i));
-    (invoices || []).forEach(i => map.set(i.id, i));
-    return [...map.values()];
-  }, [yearInvoices, invoices]);
-
-  // Thông tin cố định của HKD
-  const [hkdInfo, setHkdInfo] = useState({
-    name: currentUser?.store?.name || '',
-    address: currentUser?.store?.address || '',
-    taxCode: '',
-    businessLocation: currentUser?.store?.address || ''
+  // Khởi tạo tức thì từ bộ nhớ đệm RAM (0ms, 0 Read nếu đã mở trong phiên)
+  const [summariesByYear, setSummariesByYear] = useState<Record<number, YearlyTaxSummaryData>>(() => {
+    if (!storeId) return {};
+    const initial = getCachedYearlyTaxSummary(storeId, currentYear);
+    return initial ? { [currentYear]: initial } : {};
   });
 
-  const mergedDailyStats=dailyStats;
+  const [isLoading, setIsLoading] = useState<boolean>(() => {
+    if (!storeId) return false;
+    return !getCachedYearlyTaxSummary(storeId, currentYear);
+  });
+  const [isRefreshingServer, setIsRefreshingServer] = useState(false);
+  const [isRebuildingRange, setIsRebuildingRange] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string>('');
+  const [loadError, setLoadError] = useState<string>('');
 
-  // Helper tính doanh thu và kiểm tra độ đầy đủ của Quý:
-  // Kết hợp chuẩn xác stats từ DB và fallback hóa đơn cho các ngày chưa có stats
-  const getQuarterInfo = useCallback((startMonth: number, endMonth: number) => {
-    const mStartStr = String(startMonth).padStart(2, '0');
-    const mEndStr = String(endMonth).padStart(2, '0');
-    const startDStr = `${selectedYear}-${mStartStr}-01`;
-    const lastDayOfMonth = endOfMonth(new Date(selectedYear, endMonth - 1, 1));
-    const endDStr = format(lastDayOfMonth, 'yyyy-MM-dd');
+  // Thông tin cố định của Hộ kinh doanh (đồng bộ từ settings cửa hàng — 0 Read phát sinh thêm)
+  const defaultHkdFromSettings = useMemo<TaxBusinessInfo>(() => {
+    const saved = settings?.taxBusinessInfo;
+    const fallbackName = settings?.storeName || currentUser?.store?.name || '';
+    const fallbackAddr = settings?.address || currentUser?.store?.address || '';
+    return {
+      name: saved?.name ?? fallbackName,
+      taxCode: saved?.taxCode ?? '',
+      address: saved?.address ?? fallbackAddr,
+      businessLocation: saved?.businessLocation ?? fallbackAddr,
+    };
+  }, [
+    settings?.taxBusinessInfo?.name,
+    settings?.taxBusinessInfo?.taxCode,
+    settings?.taxBusinessInfo?.address,
+    settings?.taxBusinessInfo?.businessLocation,
+    settings?.storeName,
+    settings?.address,
+    currentUser?.store?.name,
+    currentUser?.store?.address,
+  ]);
 
-    const startD = parseISO(startDStr);
-    const endD = parseISO(endDStr);
-    if (isNaN(startD.getTime()) || isNaN(endD.getTime()) || startD > endD) {
-      return { revenue: 0, isComplete: true, missingDaysCount: 0, missingDays: [], startMonth, endMonth };
+  const [hkdInfo, setHkdInfo] = useState<TaxBusinessInfo>(defaultHkdFromSettings);
+  const [isHkdDirty, setIsHkdDirty] = useState(false);
+  const [isSavingHkd, setIsSavingHkd] = useState(false);
+  const [hkdSavedToast, setHkdSavedToast] = useState(false);
+
+  // Tự động điền thông tin HKD từ settings khi settings tải xong (nếu người dùng chưa đang gõ dở)
+  useEffect(() => {
+    if (!isHkdDirty) {
+      setHkdInfo(defaultHkdFromSettings);
     }
+  }, [defaultHkdFromSettings, isHkdDirty]);
 
-    const allQuarterDays = eachDayOfInterval({ start: startD, end: endD });
-    const todayStr = getVietnamBusinessDate();
-    const elapsedDays = allQuarterDays.filter(d => format(d, 'yyyy-MM-dd') <= todayStr);
+  // Nạp dữ liệu năm đang chọn (Ưu tiên RAM cache -> 1 document `year_${storeId}_${year}` -> gom 1 lần từ `daily_stats`)
+  const ensureYearsLoaded = useCallback(
+    async (years: number[], opts?: { forceRefreshFromServer?: boolean; rebuildFromDailyStats?: boolean }) => {
+      if (!storeId || years.length === 0) return;
+      const uniqueYears = [...new Set(years.filter(y => Number.isFinite(y) && y >= 2000 && y <= 2100))];
+      if (uniqueYears.length === 0) return;
 
-    const reconciledDates = coveredDays;
-    const missingDays: string[] = [];
+      const missingInState = uniqueYears.filter(
+        y => opts?.forceRefreshFromServer || opts?.rebuildFromDailyStats || !getCachedYearlyTaxSummary(storeId, y)
+      );
 
-    elapsedDays.forEach(d => {
-      const dStr = format(d, 'yyyy-MM-dd');
-      const isCovered = reconciledDates.has(dStr) || confirmedZeroDays.has(dStr);
-      if (!isCovered) {
-        missingDays.push(dStr);
+      if (missingInState.length === 0) {
+        setSummariesByYear(prev => {
+          const next = { ...prev };
+          let changed = false;
+          for (const y of uniqueYears) {
+            const cached = getCachedYearlyTaxSummary(storeId, y);
+            if (cached && next[y]?.updatedAt !== cached.updatedAt) {
+              next[y] = cached;
+              changed = true;
+            } else if (cached && !next[y]) {
+              next[y] = cached;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        setIsLoading(false);
+        return;
       }
+
+      if (!opts?.forceRefreshFromServer && !opts?.rebuildFromDailyStats) {
+        setIsLoading(true);
+      }
+      setLoadError('');
+
+      try {
+        const loaded = await Promise.all(
+          uniqueYears.map(y => loadYearlyTaxSummary(storeId, y, opts))
+        );
+        setSummariesByYear(prev => {
+          const next = { ...prev };
+          loaded.forEach(item => {
+            next[item.summaryYear] = item;
+          });
+          return next;
+        });
+      } catch (err: any) {
+        console.error('Lỗi tải dữ liệu tổng hợp doanh thu năm:', err);
+        setLoadError(err?.message || 'Không thể tải dữ liệu tổng hợp doanh thu. Vui lòng thử làm mới lại.');
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [storeId]
+  );
+
+  // Tải năm đang chọn cho thẻ Tổng hợp doanh thu (KHÔNG phụ thuộc fromDate/toDate -> đổi ngày không bao giờ tải lại!)
+  useEffect(() => {
+    void ensureYearsLoaded([selectedYear]);
+  }, [selectedYear, ensureYearsLoaded]);
+
+  // Lắng nghe cập nhật tức thì từ RAM cache (khi vừa thanh toán/hủy đơn trên cùng thiết bị -> 0 Read)
+  useEffect(() => {
+    if (!storeId) return;
+    return subscribeTaxSummaryCache(() => {
+      setSummariesByYear(prev => {
+        const next = { ...prev };
+        let changed = false;
+        const keys = new Set<number>([...Object.keys(prev).map(Number), selectedYear]);
+        for (const y of keys) {
+          const cached = getCachedYearlyTaxSummary(storeId, y);
+          if (cached && prev[y]?.updatedAt !== cached.updatedAt) {
+            next[y] = cached;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
     });
+  }, [storeId, selectedYear]);
 
-    // 1. Doanh thu từ dailyStats cho toàn bộ các ngày có stats (kể cả live_tracking/partial cũng không được bỏ qua tiền)
-    const statsRevenue = mergedDailyStats
-      .filter(s => {
-        const year = parseInt(s.date.slice(0, 4), 10);
-        const month = parseInt(s.date.split('-')[1], 10);
-        return year === selectedYear && month >= startMonth && month <= endMonth;
-      })
-      .reduce((sum, s) => sum + (s.totalRevenue || 0), 0);
+  // Nếu khoảng ngày in sổ [fromDate, toDate] chạm sang năm khác (VD chọn tháng 12 năm ngoái), tự nạp nhẹ 1 doc của năm đó
+  useEffect(() => {
+    const yStart = /^\d{4}-\d{2}-\d{2}$/.test(fromDate) ? parseInt(fromDate.slice(0, 4), 10) : NaN;
+    const yEnd = /^\d{4}-\d{2}-\d{2}$/.test(toDate) ? parseInt(toDate.slice(0, 4), 10) : NaN;
+    const extraYears: number[] = [];
+    if (Number.isFinite(yStart) && yStart !== selectedYear) extraYears.push(yStart);
+    if (Number.isFinite(yEnd) && yEnd !== selectedYear && yEnd !== yStart) extraYears.push(yEnd);
+    if (extraYears.length > 0) {
+      void ensureYearsLoaded(extraYears);
+    }
+  }, [fromDate, toDate, selectedYear, ensureYearsLoaded]);
 
-    // 2. Doanh thu từ hóa đơn fallback cho các ngày không có trong mergedDailyStats
-    const existingStatDates = new Set(mergedDailyStats.map(s => s.date));
-    const fallbackInvoicesRevenue = effectiveInvoices.filter(inv => {
-      const invBDate = inv.businessDate || getVietnamBusinessDate(inv.date);
-      const invYear = inv.businessYear || parseInt(invBDate.slice(0, 4), 10);
-      const invMonth = parseInt(invBDate.slice(5, 7), 10);
-      return invYear === selectedYear && invMonth >= startMonth && invMonth <= endMonth && !existingStatDates.has(invBDate);
-    }).reduce((sum, inv) => sum + inv.total, 0);
+  const handleManualRefresh = async () => {
+    if (!storeId || isRefreshingServer) return;
+    setIsRefreshingServer(true);
+    setSyncNotice('');
+    try {
+      await ensureYearsLoaded([selectedYear], { rebuildFromDailyStats: true });
+      setSyncNotice(`Đã cập nhật số liệu mới nhất năm ${selectedYear}.`);
+      setTimeout(() => setSyncNotice(''), 3500);
+    } finally {
+      setIsRefreshingServer(false);
+    }
+  };
 
-    const revenue = statsRevenue + fallbackInvoicesRevenue;
-    const isComplete = missingDays.length === 0;
+  const handleRebuildSelectedRange = async () => {
+    if (!storeId || isRebuildingRange) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate) || fromDate > toDate || toDate > todayVn) {
+      alert('Vui lòng chọn khoảng Từ ngày – Đến ngày hợp lệ (không vượt quá hôm nay) trước khi đồng bộ.');
+      return;
+    }
+    setIsRebuildingRange(true);
+    setSyncNotice('');
+    try {
+      const res = await rebuildTaxRangeFromInvoices(storeId, fromDate, toDate);
+      const yStart = parseInt(fromDate.slice(0, 4), 10);
+      const yEnd = parseInt(toDate.slice(0, 4), 10);
+      const affected = [...new Set([selectedYear, yStart, yEnd])];
+      setSummariesByYear(prev => {
+        const next = { ...prev };
+        for (const y of affected) {
+          const cached = getCachedYearlyTaxSummary(storeId, y);
+          if (cached) next[y] = cached;
+        }
+        return next;
+      });
+      setSyncNotice(
+        `Đã đối chiếu từ hóa đơn gốc (${format(parseISO(fromDate), 'dd/MM/yyyy')} – ${format(parseISO(toDate), 'dd/MM/yyyy')}): ${res.daysWithSales} ngày có bán hàng · ${res.invoiceCount} hóa đơn · ${res.totalRevenue.toLocaleString('vi-VN')}đ.`
+      );
+    } catch (err: any) {
+      console.error('Lỗi đồng bộ khoảng ngày từ hóa đơn gốc:', err);
+      alert(err?.message || 'Không thể đồng bộ từ hóa đơn gốc. Vui lòng kiểm tra kết nối mạng.');
+    } finally {
+      setIsRebuildingRange(false);
+    }
+  };
 
-    return {
-      revenue,
-      isComplete,
-      missingDaysCount: missingDays.length,
-      missingDays,
-      startMonth,
-      endMonth
-    };
-  }, [selectedYear, mergedDailyStats, confirmedZeroDays, coveredDays, effectiveInvoices]);
+  const handleSaveHkd = async () => {
+    if (!onSaveTaxBusinessInfo || isSavingHkd) return;
+    setIsSavingHkd(true);
+    try {
+      const cleaned: TaxBusinessInfo = {
+        name: hkdInfo.name.trim(),
+        taxCode: hkdInfo.taxCode.trim(),
+        address: hkdInfo.address.trim(),
+        businessLocation: hkdInfo.businessLocation.trim(),
+      };
+      await onSaveTaxBusinessInfo(cleaned);
+      setHkdInfo(cleaned);
+      setIsHkdDirty(false);
+      setHkdSavedToast(true);
+      setTimeout(() => setHkdSavedToast(false), 3000);
+    } catch (err) {
+      console.error('Lỗi lưu thông tin Hộ kinh doanh:', err);
+      alert('Không thể lưu thông tin Hộ kinh doanh. Vui lòng thử lại.');
+    } finally {
+      setIsSavingHkd(false);
+    }
+  };
 
-  const q1Info = useMemo(() => getQuarterInfo(1, 3), [getQuarterInfo]);
-  const q2Info = useMemo(() => getQuarterInfo(4, 6), [getQuarterInfo]);
-  const q3Info = useMemo(() => getQuarterInfo(7, 9), [getQuarterInfo]);
-  const q4Info = useMemo(() => getQuarterInfo(10, 12), [getQuarterInfo]);
+  const currentYearSummary = summariesByYear[selectedYear];
 
-  // Calculate 6-month revenues and completeness
-  const firstHalfInfo = useMemo(() => {
-    return {
-      revenue: q1Info.revenue + q2Info.revenue,
-      isComplete: q1Info.isComplete && q2Info.isComplete,
-      missingDaysCount: q1Info.missingDaysCount + q2Info.missingDaysCount,
-      missingDays: [...q1Info.missingDays, ...q2Info.missingDays]
-    };
-  }, [q1Info, q2Info]);
+  // Hàm cộng tổng doanh thu trong khoảng tháng [startMonth..endMonth] trực tiếp từ map ngày trong RAM (0ms)
+  const getPeriodSummary = useCallback(
+    (startMonth: number, endMonth: number) => {
+      const revenues: Record<string, number> = currentYearSummary?.dailyRevenues || {};
+      const counts: Record<string, number> = currentYearSummary?.dailyInvoiceCounts || {};
+      let revenue = 0;
+      let activeDays = 0;
+      let invoiceCount = 0;
 
-  const secondHalfInfo = useMemo(() => {
-    return {
-      revenue: q3Info.revenue + q4Info.revenue,
-      isComplete: q3Info.isComplete && q4Info.isComplete,
-      missingDaysCount: q3Info.missingDaysCount + q4Info.missingDaysCount,
-      missingDays: [...q3Info.missingDays, ...q4Info.missingDays]
-    };
-  }, [q3Info, q4Info]);
-
-  const yearInfo = useMemo(() => {
-    return {
-      revenue: firstHalfInfo.revenue + secondHalfInfo.revenue,
-      isComplete: firstHalfInfo.isComplete && secondHalfInfo.isComplete,
-      missingDaysCount: firstHalfInfo.missingDaysCount + secondHalfInfo.missingDaysCount,
-      missingDays: [...firstHalfInfo.missingDays, ...secondHalfInfo.missingDays]
-    };
-  }, [firstHalfInfo, secondHalfInfo]);
-
-  // Danh sách các ngày còn thiếu trong khoảng chọn hiện tại [fromDate, toDate]
-  const missingDatesInRange = useMemo(() => {
-    const start = parseISO(fromDate);
-    const end = parseISO(toDate);
-    if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) return [];
-
-    const days = eachDayOfInterval({ start, end });
-    const todayStr = getVietnamBusinessDate();
-    const reconciledDates = coveredDays;
-    const missing: string[] = [];
-
-    days.forEach(d => {
-      const dStr = format(d, 'yyyy-MM-dd');
-      if (dStr <= todayStr) {
-        const isCovered = reconciledDates.has(dStr) || confirmedZeroDays.has(dStr);
-        if (!isCovered) {
-          missing.push(dStr);
+      for (const [dateStr, val] of Object.entries(revenues)) {
+        const y = parseInt(dateStr.slice(0, 4), 10);
+        const m = parseInt(dateStr.slice(5, 7), 10);
+        if (y === selectedYear && m >= startMonth && m <= endMonth && val > 0) {
+          revenue += val;
+          activeDays += 1;
+          invoiceCount += counts[dateStr] || 0;
         }
       }
-    });
 
-    return missing;
-  }, [fromDate, toDate, mergedDailyStats, confirmedZeroDays, coveredDays]);
+      const mStartStr = String(startMonth).padStart(2, '0');
+      const startDStr = `${selectedYear}-${mStartStr}-01`;
+      const endOfLastMonth = format(endOfMonth(new Date(selectedYear, endMonth - 1, 1)), 'yyyy-MM-dd');
+      const clampedEndDStr = endOfLastMonth > todayVn ? todayVn : endOfLastMonth;
 
-  // Calculate daily revenue for the selected date range
+      return {
+        revenue,
+        activeDays,
+        invoiceCount,
+        startMonth,
+        endMonth,
+        rangeStart: startDStr,
+        rangeEnd: clampedEndDStr >= startDStr ? clampedEndDStr : startDStr,
+      };
+    },
+    [currentYearSummary, selectedYear, todayVn]
+  );
+
+  const monthSummaries = useMemo(
+    () =>
+      Array.from({ length: 12 }, (_, idx) => {
+        const m = idx + 1;
+        return {
+          month: m,
+          title: `Tháng ${m}`,
+          info: getPeriodSummary(m, m),
+        };
+      }),
+    [getPeriodSummary]
+  );
+
+  const q1Info = useMemo(() => getPeriodSummary(1, 3), [getPeriodSummary]);
+  const q2Info = useMemo(() => getPeriodSummary(4, 6), [getPeriodSummary]);
+  const q3Info = useMemo(() => getPeriodSummary(7, 9), [getPeriodSummary]);
+  const q4Info = useMemo(() => getPeriodSummary(10, 12), [getPeriodSummary]);
+
+  const firstHalfInfo = useMemo(
+    () => ({
+      revenue: q1Info.revenue + q2Info.revenue,
+      activeDays: q1Info.activeDays + q2Info.activeDays,
+      invoiceCount: q1Info.invoiceCount + q2Info.invoiceCount,
+      rangeStart: q1Info.rangeStart,
+      rangeEnd: q2Info.rangeEnd,
+    }),
+    [q1Info, q2Info]
+  );
+
+  const secondHalfInfo = useMemo(
+    () => ({
+      revenue: q3Info.revenue + q4Info.revenue,
+      activeDays: q3Info.activeDays + q4Info.activeDays,
+      invoiceCount: q3Info.invoiceCount + q4Info.invoiceCount,
+      rangeStart: q3Info.rangeStart,
+      rangeEnd: q4Info.rangeEnd,
+    }),
+    [q3Info, q4Info]
+  );
+
+  const yearInfo = useMemo(
+    () => ({
+      revenue: firstHalfInfo.revenue + secondHalfInfo.revenue,
+      activeDays: firstHalfInfo.activeDays + secondHalfInfo.activeDays,
+      invoiceCount: firstHalfInfo.invoiceCount + secondHalfInfo.invoiceCount,
+    }),
+    [firstHalfInfo, secondHalfInfo]
+  );
+
+  // Các mốc chọn nhanh khoảng ngày in sổ S1a-HKD
+  const applyPreset = (preset: 'today' | 'yesterday' | 'this_month' | 'this_quarter' | 'this_year') => {
+    const todayDate = parseISO(`${todayVn}T00:00:00`);
+    if (preset === 'today') {
+      setFromDate(todayVn);
+      setToDate(todayVn);
+      setSelectedYear(currentYear);
+    } else if (preset === 'yesterday') {
+      const yest = format(subDays(todayDate, 1), 'yyyy-MM-dd');
+      setFromDate(yest);
+      setToDate(yest);
+      setSelectedYear(parseInt(yest.slice(0, 4), 10));
+    } else if (preset === 'this_month') {
+      const mStart = `${todayVn.slice(0, 7)}-01`;
+      setFromDate(mStart);
+      setToDate(todayVn);
+      setSelectedYear(currentYear);
+    } else if (preset === 'this_quarter') {
+      const curMonth = parseInt(todayVn.slice(5, 7), 10);
+      const qStartMonth = Math.floor((curMonth - 1) / 3) * 3 + 1;
+      const qStart = `${currentYear}-${String(qStartMonth).padStart(2, '0')}-01`;
+      setFromDate(qStart);
+      setToDate(todayVn);
+      setSelectedYear(currentYear);
+    } else if (preset === 'this_year') {
+      const yStart = `${selectedYear}-01-01`;
+      const yEnd = selectedYear === currentYear ? todayVn : `${selectedYear}-12-31`;
+      setFromDate(yStart);
+      setToDate(yEnd);
+    }
+  };
+
+  // Tính doanh thu từng ngày trong khoảng [fromDate, toDate] trực tiếp trên RAM (0ms, 0 Read)
+  // Ghi đầy đủ tất cả các ngày trong khoảng chọn vào sổ (ngày không bán hàng vẫn ghi dòng doanh thu = 0đ)
   const dailyData = useMemo(() => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) return [];
+    const effectiveEndStr = toDate > todayVn ? todayVn : toDate;
+    if (fromDate > effectiveEndStr) return [];
+
     const start = parseISO(fromDate);
-    const end = parseISO(toDate);
-    
+    const end = parseISO(effectiveEndStr);
     if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) return [];
 
     const daysInInterval = eachDayOfInterval({ start, end });
-    
-    const data = daysInInterval.map(day => {
+    const rows: { date: Date; dateStr: string; revenue: number; invoiceCount: number }[] = [];
+
+    for (const day of daysInInterval) {
       const dayStr = format(day, 'yyyy-MM-dd');
-      
-      let revenue = 0;
-      const stat = mergedDailyStats.find(s => s.date === dayStr);
-      if (stat && typeof stat.totalRevenue === 'number' && (stat.invoiceCount !== undefined || stat.totalRevenue > 0)) {
-        revenue = stat.totalRevenue;
-      } else {
-        const dailyInvoices = effectiveInvoices.filter(inv => {
-          const invBDate = inv.businessDate || getVietnamBusinessDate(inv.date);
-          return invBDate === dayStr;
-        });
-        if (dailyInvoices.length > 0) {
-          revenue = dailyInvoices.reduce((sum, inv) => sum + inv.total, 0);
-        } else {
-          revenue = stat?.totalRevenue || 0;
-        }
-      }
-
-      return {
+      const y = parseInt(dayStr.slice(0, 4), 10);
+      const summary = summariesByYear[y];
+      const revenue = summary?.dailyRevenues?.[dayStr] || 0;
+      rows.push({
         date: day,
-        revenue
-      };
-    }).filter(d => d.revenue > 0); // Chỉ hiển thị ngày có phát sinh doanh thu
-    
-    return data;
-  }, [mergedDailyStats, effectiveInvoices, fromDate, toDate]);
+        dateStr: dayStr,
+        revenue,
+        invoiceCount: summary?.dailyInvoiceCounts?.[dayStr] || 0,
+      });
+    }
 
-  const totalMonthRevenue = dailyData.reduce((sum, d) => sum + d.revenue, 0);
-  const daysToFinalize = useMemo(() => {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate)
-      || fromDate > toDate || fromDate.slice(0, 4) !== String(selectedYear) || toDate.slice(0, 4) !== String(selectedYear)) return [];
-    const start = parseISO(fromDate), end = parseISO(toDate < todayVn ? toDate : todayVn);
-    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start > end) return [];
-    const verified = new Set(dailyStats.filter(stat => Number.isFinite(stat.totalRevenue) && Number.isFinite(stat.invoiceCount)).map(stat => stat.date));
-    return eachDayOfInterval({ start, end }).map(day => format(day, 'yyyy-MM-dd'))
-      .filter(day => day < todayVn && !verified.has(day));
-  }, [fromDate, toDate, selectedYear, todayVn, dailyStats]);
+    return rows;
+  }, [summariesByYear, fromDate, toDate, todayVn]);
 
-  const selectedYearStart = `${selectedYear}-01-01`;
-  const selectedYearEnd = `${selectedYear}-12-31`;
-  const isSelectedRangeValid = fromDate >= selectedYearStart && toDate <= selectedYearEnd && fromDate <= toDate && toDate <= todayVn;
-  const canExportCurrentRange = taxDataReady && isSelectedRangeValid && !isLoadingYear && missingDatesInRange.length === 0;
-  const ensureExportableRange = () => {
-    if (!isSelectedRangeValid) { alert(`Vui lòng chọn khoảng ngày hợp lệ trong năm ${selectedYear} và không vượt quá hôm nay.`); return false; }
-    if (!taxDataReady || isLoadingYear || missingDatesInRange.length > 0) { alert('Dữ liệu kỳ này chưa đối soát đầy đủ. Hãy tải đối soát xong trước khi in sổ.'); return false; }
-    return true;
-  };
+  const totalRangeRevenue = useMemo(
+    () => dailyData.reduce((sum, d) => sum + d.revenue, 0),
+    [dailyData]
+  );
+
+  const isSelectedRangeValid =
+    /^\d{4}-\d{2}-\d{2}$/.test(fromDate) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(toDate) &&
+    fromDate <= toDate &&
+    toDate <= todayVn;
+
+  const canPrintBook = isSelectedRangeValid && !isLoading;
 
   const handlePrintReport = () => {
-    if (!ensureExportableRange()) return;
+    if (!isSelectedRangeValid) {
+      alert('Vui lòng chọn khoảng Từ ngày – Đến ngày hợp lệ và không vượt quá ngày hôm nay.');
+      return;
+    }
+
+    // Tự động lưu ngầm thông tin HKD nếu người dùng vừa nhập/sửa trước khi bấm In Sổ
+    if (isHkdDirty && onSaveTaxBusinessInfo) {
+      void handleSaveHkd();
+    }
+
     const printWindow = window.open('', '_blank');
     if (!printWindow) return;
-    
-    const rowsHtml = dailyData.map(d => `
+
+    const rowsHtml = dailyData
+      .map(
+        d => `
       <tr>
         <td>${format(d.date, 'dd/MM/yyyy')}</td>
         <td class="text-left">Doanh thu dịch vụ ăn uống</td>
         <td class="text-right">${d.revenue.toLocaleString('vi-VN')}</td>
       </tr>
-    `).join('');
+    `
+      )
+      .join('');
 
     const html = `
       <html>
@@ -456,7 +497,7 @@ export const TaxReportView = ({ invoices, isInvoicesReady = true, currentUser, o
               ${rowsHtml}
               <tr style="font-weight: bold;">
                 <td colspan="2">Tổng cộng</td>
-                <td class="text-right">${totalMonthRevenue.toLocaleString('vi-VN')}</td>
+                <td class="text-right">${totalRangeRevenue.toLocaleString('vi-VN')}</td>
               </tr>
             </tbody>
           </table>
@@ -482,30 +523,41 @@ export const TaxReportView = ({ invoices, isInvoicesReady = true, currentUser, o
     }, 500);
   };
 
+  const yesterdayVn = useMemo(
+    () => format(subDays(parseISO(`${todayVn}T00:00:00`), 1), 'yyyy-MM-dd'),
+    [todayVn]
+  );
+  const thisMonthStartVn = `${todayVn.slice(0, 7)}-01`;
+  const thisQuarterStartVn = useMemo(() => {
+    const curMonth = parseInt(todayVn.slice(5, 7), 10);
+    const qStartMonth = Math.floor((curMonth - 1) / 3) * 3 + 1;
+    return `${currentYear}-${String(qStartMonth).padStart(2, '0')}-01`;
+  }, [todayVn, currentYear]);
+  const selectedYearStartVn = `${selectedYear}-01-01`;
+  const selectedYearEndVn = selectedYear === currentYear ? todayVn : `${selectedYear}-12-31`;
+
   return (
-    <div className="p-8 space-y-6 pb-20 h-full overflow-y-auto">
-      {currentUser?.role === 'admin' && daysToFinalize.length > 0 && (
-        <button type="button" disabled={isReconciling || isLoadingYear} onClick={() => reconcileDays(daysToFinalize)}
-          className="self-start px-4 py-2 rounded-xl bg-amber-600 text-white text-sm font-semibold disabled:opacity-50">
-          {isReconciling ? 'Đang đối soát…' : `Đối soát và chốt ${daysToFinalize.length} ngày trong khoảng chọn`}
-        </button>
-      )}
-      {reconcileResult && (
-        <div role="status" className="p-3 rounded-xl bg-amber-500/10 text-amber-700 dark:text-amber-300">
-          Đã chốt {reconcileResult.saved} ngày. Còn {reconcileResult.skipped.length} ngày cần kiểm tra.
-          <ul className="list-disc pl-5 max-h-48 overflow-auto">
-            {reconcileResult.skipped.map(issue => <li key={issue}>{issue}</li>)}
-          </ul>
+    <div className="p-4 md:p-8 space-y-6 pb-20 h-full overflow-y-auto">
+      {loadError && (
+        <div role="status" className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-sm">
+          {loadError}
         </div>
       )}
-      {(!taxDataReady || taxError) && <div role="status" className="p-3 rounded-xl bg-amber-500/10 text-amber-700">{taxError || 'Chưa xác nhận đủ hóa đơn từ server. Chức năng in/xuất sẽ mở sau khi đồng bộ hoàn tất.'}</div>}
-      <div className="flex justify-between items-center">
+
+      {syncNotice && (
+        <div role="status" className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-400 text-sm flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{syncNotice}</span>
+        </div>
+      )}
+
+      <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2">
         <div>
           <h2 className="text-2xl font-bold flex items-center gap-2">
             <FileText className="w-6 h-6 text-emerald-500" />
             Sổ thống kê & Báo cáo bán hàng
           </h2>
-          <p className="text-gray-500">Tổng hợp doanh thu bán hàng nội bộ và trích xuất bảng kê định kỳ.</p>
+          <p className="text-gray-500 text-sm">Tổng hợp doanh thu kê khai thuế định kỳ và in sổ doanh thu bán hàng S1a-HKD mỗi ngày.</p>
         </div>
       </div>
 
@@ -513,8 +565,10 @@ export const TaxReportView = ({ invoices, isInvoicesReady = true, currentUser, o
         <button
           onClick={() => setTaxRevenueType('under_1b')}
           className={cn(
-            "pb-4 px-4 text-sm font-bold transition-all border-b-2",
-            taxRevenueType === 'under_1b' ? "border-emerald-500 text-emerald-600 dark:text-emerald-500" : "border-transparent text-gray-500 hover:text-gray-900 dark:hover:text-white"
+            'pb-4 px-4 text-sm font-bold transition-all border-b-2 cursor-pointer',
+            taxRevenueType === 'under_1b'
+              ? 'border-emerald-500 text-emerald-600 dark:text-emerald-500'
+              : 'border-transparent text-gray-500 hover:text-gray-900 dark:hover:text-white'
           )}
         >
           Doanh thu &lt; 1 tỷ/năm
@@ -522,8 +576,10 @@ export const TaxReportView = ({ invoices, isInvoicesReady = true, currentUser, o
         <button
           onClick={() => setTaxRevenueType('over_1b')}
           className={cn(
-            "pb-4 px-4 text-sm font-bold transition-all border-b-2",
-            taxRevenueType === 'over_1b' ? "border-emerald-500 text-emerald-600 dark:text-emerald-500" : "border-transparent text-gray-500 hover:text-gray-900 dark:hover:text-white"
+            'pb-4 px-4 text-sm font-bold transition-all border-b-2 cursor-pointer',
+            taxRevenueType === 'over_1b'
+              ? 'border-emerald-500 text-emerald-600 dark:text-emerald-500'
+              : 'border-transparent text-gray-500 hover:text-gray-900 dark:hover:text-white'
           )}
         >
           Doanh thu &gt; 1 tỷ/năm
@@ -536,124 +592,203 @@ export const TaxReportView = ({ invoices, isInvoicesReady = true, currentUser, o
         </div>
       ) : (
         <div className="space-y-6">
-          <div className="bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-2xl p-6">
-            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6">
-              <div className="flex items-center gap-3">
+          {/* 1. THẺ TỔNG HỢP DOANH THU KÊ KHAI THUẾ */}
+          <div className="bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-2xl p-5 md:p-6">
+            <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 mb-6">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <h3 className="font-bold text-lg">Tổng hợp doanh thu</h3>
-                <select 
-                  value={selectedYear} 
-                  onChange={(e) => setSelectedYear(Number(e.target.value))}
-                  className="bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-lg px-3 py-1 font-bold text-sm outline-none focus:border-emerald-500"
+                <select
+                  value={selectedYear}
+                  onChange={e => {
+                    const y = Number(e.target.value);
+                    setSelectedYear(y);
+                    if (y === currentYear) {
+                      setFromDate(todayVn);
+                      setToDate(todayVn);
+                    } else {
+                      setFromDate(`${y}-01-01`);
+                      setToDate(`${y}-12-31`);
+                    }
+                  }}
+                  className="bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-lg px-3 py-1.5 font-bold text-sm outline-none focus:border-emerald-500 cursor-pointer"
                 >
                   {[...Array(5)].map((_, i) => {
-                    const year = new Date().getFullYear() - i;
-                    return <option key={year} value={year}>Năm {year}</option>;
+                    const year = currentYear - i;
+                    return (
+                      <option key={year} value={year}>
+                        Năm {year}
+                      </option>
+                    );
                   })}
                 </select>
-                {isLoadingYear && (
-                  <span className="text-xs text-amber-600 dark:text-amber-400 font-medium flex items-center gap-1.5 bg-amber-500/10 px-2 py-1 rounded-md">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-500" />
-                    {loadingStatusText || `Đang nạp dữ liệu năm ${selectedYear}...`}
-                  </span>
-                )}
+
+                <button
+                  type="button"
+                  onClick={handleManualRefresh}
+                  disabled={isRefreshingServer || isLoading}
+                  title="Cập nhật lại số tổng hợp mới nhất từ máy chủ"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 text-xs font-semibold text-gray-600 dark:text-gray-300 hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={cn('w-3.5 h-3.5', (isRefreshingServer || isLoading) && 'animate-spin text-emerald-500')} />
+                  <span>{isLoading ? 'Đang nạp...' : 'Làm mới'}</span>
+                </button>
               </div>
-              
-              <div className="flex bg-black/5 dark:bg-white/5 p-1 rounded-xl">
-                <button
-                  onClick={() => setSummaryViewMode('quarter')}
-                  className={cn("px-4 py-1.5 rounded-lg text-sm font-bold transition-all", summaryViewMode === 'quarter' ? "bg-white dark:bg-[#151619] shadow-sm text-emerald-600 dark:text-emerald-500" : "text-gray-500 hover:text-gray-900 dark:hover:text-white")}
-                >
-                  Theo Quý
-                </button>
-                <button
-                  onClick={() => setSummaryViewMode('half')}
-                  className={cn("px-4 py-1.5 rounded-lg text-sm font-bold transition-all", summaryViewMode === 'half' ? "bg-white dark:bg-[#151619] shadow-sm text-emerald-600 dark:text-emerald-500" : "text-gray-500 hover:text-gray-900 dark:hover:text-white")}
-                >
-                  6 Tháng
-                </button>
-                <button
-                  onClick={() => setSummaryViewMode('year')}
-                  className={cn("px-4 py-1.5 rounded-lg text-sm font-bold transition-all", summaryViewMode === 'year' ? "bg-white dark:bg-[#151619] shadow-sm text-emerald-600 dark:text-emerald-500" : "text-gray-500 hover:text-gray-900 dark:hover:text-white")}
-                >
-                  Cả Năm
-                </button>
+
+              <div className="flex flex-wrap bg-black/5 dark:bg-white/5 p-1 rounded-xl">
+                {[
+                  { id: 'month', label: 'Theo Tháng' },
+                  { id: 'quarter', label: 'Theo Quý' },
+                  { id: 'half', label: '6 Tháng' },
+                  { id: 'year', label: 'Cả Năm' },
+                ].map(tab => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setSummaryViewMode(tab.id as any)}
+                    className={cn(
+                      'px-3.5 py-1.5 rounded-lg text-sm font-bold transition-all cursor-pointer',
+                      summaryViewMode === tab.id
+                        ? 'bg-white dark:bg-[#151619] shadow-sm text-emerald-600 dark:text-emerald-500'
+                        : 'text-gray-500 hover:text-gray-900 dark:hover:text-white'
+                    )}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
               </div>
             </div>
+
+            {summaryViewMode === 'month' && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                {monthSummaries.map(({ month, title, info }) => {
+                  const isFutureMonth = selectedYear === currentYear && month > parseInt(todayVn.slice(5, 7), 10);
+                  const isSelectedRange = fromDate === info.rangeStart && toDate === info.rangeEnd;
+                  return (
+                    <button
+                      key={month}
+                      type="button"
+                      disabled={isFutureMonth}
+                      onClick={() => {
+                        setFromDate(info.rangeStart);
+                        setToDate(info.rangeEnd);
+                      }}
+                      title={isFutureMonth ? 'Tháng chưa tới' : `Bấm để xem & in sổ ${title}/${selectedYear}`}
+                      className={cn(
+                        'text-left bg-white dark:bg-[#151619] border rounded-xl p-3.5 shadow-sm transition-all',
+                        isFutureMonth
+                          ? 'opacity-45 cursor-not-allowed border-black/5 dark:border-white/5'
+                          : isSelectedRange
+                            ? 'border-emerald-500 ring-1 ring-emerald-500/40 cursor-pointer'
+                            : 'border-black/5 dark:border-white/5 hover:border-emerald-500/40 cursor-pointer'
+                      )}
+                    >
+                      <div className="flex items-center justify-between mb-1">
+                        <p className="text-xs text-gray-500 font-bold uppercase">{title}</p>
+                        {info.activeDays > 0 && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold">
+                            {info.activeDays} ngày
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-base font-bold text-emerald-600 dark:text-emerald-500 truncate">
+                        {info.revenue.toLocaleString('vi-VN')}đ
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             {summaryViewMode === 'quarter' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
                 {[
-                  { title: 'Quý 1', info: q1Info },
-                  { title: 'Quý 2', info: q2Info },
-                  { title: 'Quý 3', info: q3Info },
-                  { title: 'Quý 4', info: q4Info }
-                ].map(({ title, info }) => (
-                  <div key={title} className="bg-white dark:bg-[#151619] border border-black/5 dark:border-white/5 rounded-xl p-4 shadow-sm flex flex-col justify-between">
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <p className="text-xs text-gray-500 font-bold uppercase">{title}</p>
-                        {!info.isComplete && info.missingDaysCount > 0 ? (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 font-medium border border-amber-500/20" title={`Còn ${info.missingDaysCount} ngày chưa có dữ liệu đối soát`}>
-                            Chưa đủ ({info.missingDaysCount} ngày)
-                          </span>
-                        ) : (
+                  { title: 'Quý 1', sub: 'Tháng 1 – 3', info: q1Info },
+                  { title: 'Quý 2', sub: 'Tháng 4 – 6', info: q2Info },
+                  { title: 'Quý 3', sub: 'Tháng 7 – 9', info: q3Info },
+                  { title: 'Quý 4', sub: 'Tháng 10 – 12', info: q4Info },
+                ].map(({ title, sub, info }) => {
+                  const isFutureQuarter =
+                    selectedYear === currentYear && info.startMonth > parseInt(todayVn.slice(5, 7), 10);
+                  const isSelectedRange = fromDate === info.rangeStart && toDate === info.rangeEnd;
+                  return (
+                    <button
+                      key={title}
+                      type="button"
+                      disabled={isFutureQuarter}
+                      onClick={() => {
+                        setFromDate(info.rangeStart);
+                        setToDate(info.rangeEnd);
+                      }}
+                      title={isFutureQuarter ? 'Quý chưa tới' : `Bấm để chọn kỳ in sổ ${title}`}
+                      className={cn(
+                        'text-left bg-white dark:bg-[#151619] border rounded-xl p-4 shadow-sm flex flex-col justify-between transition-all',
+                        isFutureQuarter
+                          ? 'opacity-50 cursor-not-allowed border-black/5 dark:border-white/5'
+                          : isSelectedRange
+                            ? 'border-emerald-500 ring-1 ring-emerald-500/40 cursor-pointer'
+                            : 'border-black/5 dark:border-white/5 hover:border-emerald-500/40 cursor-pointer'
+                      )}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <p className="text-xs text-gray-500 font-bold uppercase">
+                            {title} <span className="font-normal opacity-75">({sub})</span>
+                          </p>
                           <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
-                            Đã đối soát
+                            {info.activeDays > 0 ? `${info.activeDays} ngày bán` : '0 ngày bán'}
                           </span>
-                        )}
+                        </div>
+                        <p className="text-xl font-bold text-emerald-600 dark:text-emerald-500 mt-1">
+                          {info.revenue.toLocaleString('vi-VN')}đ
+                        </p>
                       </div>
-                      <p className="text-lg font-bold text-emerald-600 dark:text-emerald-500">{info.revenue.toLocaleString('vi-VN')}đ</p>
-                    </div>
-                    {!info.isComplete && info.missingDaysCount > 0 && (
-                      <button
-                        type="button"
-                        disabled={isLoadingYear}
-                        onClick={() => reconcileDays(info.missingDays)}
-                        className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 font-medium mt-2 pt-2 border-t border-black/5 dark:border-white/5 cursor-pointer disabled:opacity-50"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        <span>Tải đối soát {title}</span>
-                      </button>
-                    )}
-                  </div>
-                ))}
+                      {info.invoiceCount > 0 && (
+                        <p className="text-[11px] text-gray-400 mt-2 pt-2 border-t border-black/5 dark:border-white/5">
+                          Tổng cộng {info.invoiceCount.toLocaleString('vi-VN')} hóa đơn
+                        </p>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
             {summaryViewMode === 'half' && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {[
-                  { title: '6 Tháng Đầu Năm', info: firstHalfInfo },
-                  { title: '6 Tháng Cuối Năm', info: secondHalfInfo }
-                ].map(({ title, info }) => (
-                  <div key={title} className="bg-white dark:bg-[#151619] border border-black/5 dark:border-white/5 rounded-xl p-5 shadow-sm flex flex-col justify-between">
+                  { title: '6 Tháng Đầu Năm', sub: 'Tháng 1 – 6', info: firstHalfInfo },
+                  { title: '6 Tháng Cuối Năm', sub: 'Tháng 7 – 12', info: secondHalfInfo },
+                ].map(({ title, sub, info }) => (
+                  <button
+                    key={title}
+                    type="button"
+                    onClick={() => {
+                      if (info.rangeStart <= todayVn) {
+                        setFromDate(info.rangeStart);
+                        setToDate(info.rangeEnd > todayVn ? todayVn : info.rangeEnd);
+                      }
+                    }}
+                    className="text-left bg-white dark:bg-[#151619] border border-black/5 dark:border-white/5 hover:border-emerald-500/40 rounded-xl p-5 shadow-sm flex flex-col justify-between transition-all cursor-pointer"
+                  >
                     <div>
                       <div className="flex items-center justify-between mb-2">
-                        <p className="text-sm text-gray-500 font-bold uppercase">{title}</p>
-                        {!info.isComplete && info.missingDaysCount > 0 ? (
-                          <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 font-medium border border-amber-500/20">
-                            Chưa đủ ({info.missingDaysCount} ngày chưa đối soát)
-                          </span>
-                        ) : (
-                          <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
-                            Đã đối soát
-                          </span>
-                        )}
+                        <p className="text-sm text-gray-500 font-bold uppercase">
+                          {title} <span className="font-normal opacity-75">({sub})</span>
+                        </p>
+                        <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
+                          {info.activeDays} ngày phát sinh
+                        </span>
                       </div>
-                      <p className="text-2xl font-bold text-emerald-600 dark:text-emerald-500">{info.revenue.toLocaleString('vi-VN')}đ</p>
+                      <p className="text-2xl font-bold text-emerald-600 dark:text-emerald-500">
+                        {info.revenue.toLocaleString('vi-VN')}đ
+                      </p>
                     </div>
-                    {!info.isComplete && info.missingDaysCount > 0 && (
-                      <button
-                        type="button"
-                        disabled={isLoadingYear}
-                        onClick={() => reconcileDays(info.missingDays)}
-                        className="text-xs text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1.5 font-medium mt-3 pt-2 border-t border-black/5 dark:border-white/5 cursor-pointer disabled:opacity-50"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Tải đối soát {title}</span>
-                      </button>
+                    {info.invoiceCount > 0 && (
+                      <p className="text-xs text-gray-400 mt-3 pt-2 border-t border-black/5 dark:border-white/5">
+                        Tổng cộng {info.invoiceCount.toLocaleString('vi-VN')} hóa đơn
+                      </p>
                     )}
-                  </div>
+                  </button>
                 ))}
               </div>
             )}
@@ -664,77 +799,106 @@ export const TaxReportView = ({ invoices, isInvoicesReady = true, currentUser, o
                   <div>
                     <div className="flex items-center gap-2 mb-1">
                       <p className="text-sm text-gray-500 font-bold uppercase">Tổng Doanh Thu Cả Năm {selectedYear}</p>
-                      {!yearInfo.isComplete && yearInfo.missingDaysCount > 0 ? (
-                        <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 font-medium border border-amber-500/20">
-                          Chưa đủ ({yearInfo.missingDaysCount} ngày chưa đối soát)
-                        </span>
-                      ) : (
-                        <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
-                          Đã đối soát toàn bộ
-                        </span>
-                      )}
+                      <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
+                        {yearInfo.activeDays} ngày phát sinh
+                      </span>
                     </div>
-                    <p className="text-3xl font-bold text-blue-600 dark:text-blue-500">{yearInfo.revenue.toLocaleString('vi-VN')}đ</p>
+                    <p className="text-3xl font-bold text-blue-600 dark:text-blue-500">
+                      {yearInfo.revenue.toLocaleString('vi-VN')}đ
+                    </p>
                   </div>
                   <div className="text-left md:text-right">
-                    {!yearInfo.isComplete && yearInfo.missingDaysCount > 0 ? (
-                      <button
-                        type="button"
-                        disabled={isLoadingYear}
-                        onClick={() => reconcileDays(yearInfo.missingDays)}
-                        className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Đối soát toàn năm {selectedYear}</span>
-                      </button>
-                    ) : (
-                      <p className="text-xs text-gray-400 font-medium">Bao gồm toàn bộ hóa đơn đã hoàn thành trong năm {selectedYear}</p>
-                    )}
+                    <p className="text-xs text-gray-400 font-medium">
+                      Tổng hợp từ {yearInfo.invoiceCount.toLocaleString('vi-VN')} hóa đơn hoàn thành trong năm {selectedYear}
+                    </p>
                   </div>
                 </div>
               </div>
             )}
           </div>
 
-          <div className="bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-2xl p-6 space-y-4">
-            <h3 className="font-bold text-lg border-b border-black/5 dark:border-white/5 pb-2">Thông tin Hộ kinh doanh</h3>
+          {/* 2. THÔNG TIN HỘ KINH DOANH (LƯU CỐ ĐỊNH VÀO CÀI ĐẶT QUÁN) */}
+          <div className="bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-2xl p-5 md:p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/5 dark:border-white/5 pb-3">
+              <div>
+                <h3 className="font-bold text-lg">Thông tin Hộ kinh doanh</h3>
+                <p className="text-xs text-gray-500">Nhập 1 lần để tự động điền lên tiêu đề Sổ doanh thu S1a-HKD mỗi ngày.</p>
+              </div>
+              {onSaveTaxBusinessInfo && (
+                <button
+                  type="button"
+                  onClick={handleSaveHkd}
+                  disabled={isSavingHkd || (!isHkdDirty && !hkdSavedToast)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer',
+                    hkdSavedToast
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
+                      : isHkdDirty
+                        ? 'bg-emerald-500 hover:bg-emerald-600 text-white shadow-sm'
+                        : 'bg-black/5 dark:bg-white/5 text-gray-400 cursor-default'
+                  )}
+                >
+                  {isSavingHkd ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : hkdSavedToast ? (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span>{hkdSavedToast ? 'Đã lưu thông tin' : isHkdDirty ? 'Lưu thông tin HKD' : 'Đã lưu cố định'}</span>
+                </button>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Tên Hộ, Cá nhân KD</label>
-                <input 
-                  type="text" 
-                  value={hkdInfo.name} 
-                  onChange={e => setHkdInfo({...hkdInfo, name: e.target.value})}
+                <input
+                  type="text"
+                  value={hkdInfo.name}
+                  onChange={e => {
+                    setHkdInfo({ ...hkdInfo, name: e.target.value });
+                    setIsHkdDirty(true);
+                  }}
                   className="w-full bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-xl px-4 py-2 outline-none focus:border-emerald-500"
                   placeholder="VD: Hộ KD Nguyễn Văn A"
                 />
               </div>
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Mã số thuế</label>
-                <input 
-                  type="text" 
-                  value={hkdInfo.taxCode} 
-                  onChange={e => setHkdInfo({...hkdInfo, taxCode: e.target.value})}
+                <input
+                  type="text"
+                  value={hkdInfo.taxCode}
+                  onChange={e => {
+                    setHkdInfo({ ...hkdInfo, taxCode: e.target.value });
+                    setIsHkdDirty(true);
+                  }}
                   className="w-full bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-xl px-4 py-2 outline-none focus:border-emerald-500"
                   placeholder="Nhập mã số thuế"
                 />
               </div>
               <div className="md:col-span-2">
                 <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Địa chỉ</label>
-                <input 
-                  type="text" 
-                  value={hkdInfo.address} 
-                  onChange={e => setHkdInfo({...hkdInfo, address: e.target.value})}
+                <input
+                  type="text"
+                  value={hkdInfo.address}
+                  onChange={e => {
+                    setHkdInfo({ ...hkdInfo, address: e.target.value });
+                    setIsHkdDirty(true);
+                  }}
                   className="w-full bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-xl px-4 py-2 outline-none focus:border-emerald-500"
                   placeholder="Địa chỉ đăng ký kinh doanh"
                 />
               </div>
               <div className="md:col-span-2">
                 <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Địa điểm kinh doanh</label>
-                <input 
-                  type="text" 
-                  value={hkdInfo.businessLocation} 
-                  onChange={e => setHkdInfo({...hkdInfo, businessLocation: e.target.value})}
+                <input
+                  type="text"
+                  value={hkdInfo.businessLocation}
+                  onChange={e => {
+                    setHkdInfo({ ...hkdInfo, businessLocation: e.target.value });
+                    setIsHkdDirty(true);
+                  }}
                   className="w-full bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-xl px-4 py-2 outline-none focus:border-emerald-500"
                   placeholder="Nơi diễn ra hoạt động kinh doanh"
                 />
@@ -742,59 +906,105 @@ export const TaxReportView = ({ invoices, isInvoicesReady = true, currentUser, o
             </div>
           </div>
 
-          <div className="flex flex-wrap justify-between items-center gap-4 bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-2xl p-4">
-            <div className="flex items-center gap-4">
-              <div className="flex items-center gap-2">
-                <label className="text-sm font-bold">Từ ngày:</label>
-                <input 
-                  type="date"
-                  className="bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-xl px-4 py-2 font-bold outline-none focus:border-emerald-500"
-                  value={fromDate}
-                  onChange={e => setFromDate(e.target.value)}
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <label className="text-sm font-bold">Đến ngày:</label>
-                <input 
-                  type="date"
-                  className="bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-xl px-4 py-2 font-bold outline-none focus:border-emerald-500"
-                  value={toDate}
-                  onChange={e => setToDate(e.target.value)}
-                  min={fromDate}
-                />
-              </div>
+          {/* 3. THANH CHỌN KỲ KÊ KHAI / NGÀY IN SỔ & NÚT IN SỔ */}
+          <div className="bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-2xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold text-gray-500 uppercase flex items-center gap-1 mr-1">
+                <Calendar className="w-3.5 h-3.5" /> Chọn nhanh:
+              </span>
+              {[
+                { id: 'today', label: 'Hôm nay', active: fromDate === todayVn && toDate === todayVn },
+                { id: 'yesterday', label: 'Hôm qua', active: fromDate === yesterdayVn && toDate === yesterdayVn },
+                { id: 'this_month', label: 'Tháng này', active: fromDate === thisMonthStartVn && toDate === todayVn },
+                { id: 'this_quarter', label: 'Quý này', active: fromDate === thisQuarterStartVn && toDate === todayVn },
+                { id: 'this_year', label: `Cả năm ${selectedYear}`, active: fromDate === selectedYearStartVn && toDate === selectedYearEndVn },
+              ].map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyPreset(p.id as any)}
+                  className={cn(
+                    'px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer',
+                    p.active
+                      ? 'bg-emerald-500 text-white shadow-sm'
+                      : 'bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 text-gray-600 dark:text-gray-300 hover:border-emerald-500/40'
+                  )}
+                >
+                  {p.label}
+                </button>
+              ))}
             </div>
-            
-            <div className="flex items-center gap-2">
-              <button
-                onClick={handlePrintReport}
-                disabled={!canExportCurrentRange}
-                className="flex items-center gap-2 px-4 py-2 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-sm font-bold transition-all shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <Printer className="w-4 h-4" /> In Sổ
-              </button>
+
+            <div className="flex flex-wrap justify-between items-center gap-4 pt-1">
+              <div className="flex flex-wrap items-center gap-3 md:gap-4">
+                <div className="flex items-center gap-2">
+                  <label className="text-sm font-bold">Từ ngày:</label>
+                  <input
+                    type="date"
+                    max={todayVn}
+                    className="bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-xl px-3.5 py-2 text-sm font-bold outline-none focus:border-emerald-500"
+                    value={fromDate}
+                    onChange={e => {
+                      const nextFrom = e.target.value;
+                      setFromDate(nextFrom);
+                      if (nextFrom && toDate && nextFrom > toDate) {
+                        setToDate(nextFrom);
+                      }
+                    }}
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="text-sm font-bold">Đến ngày:</label>
+                  <input
+                    type="date"
+                    min={fromDate}
+                    max={todayVn}
+                    className="bg-white dark:bg-[#151619] border border-black/10 dark:border-white/10 rounded-xl px-3.5 py-2 text-sm font-bold outline-none focus:border-emerald-500"
+                    value={toDate}
+                    onChange={e => setToDate(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {currentUser?.role === 'admin' && (
+                  <button
+                    type="button"
+                    onClick={handleRebuildSelectedRange}
+                    disabled={isRebuildingRange || !isSelectedRangeValid}
+                    title="Chỉ dùng khi cần quét kiểm tra lại trực tiếp từ hóa đơn gốc cho khoảng ngày đang chọn"
+                    className="flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-[#151619] hover:border-blue-500/50 border border-black/10 dark:border-white/10 text-gray-600 dark:text-gray-300 rounded-xl text-xs font-semibold transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={cn('w-3.5 h-3.5', isRebuildingRange && 'animate-spin text-blue-500')} />
+                    <span>{isRebuildingRange ? 'Đang đối chiếu...' : 'Đối chiếu lại từ hóa đơn'}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handlePrintReport}
+                  disabled={!canPrintBook}
+                  className="flex items-center gap-2 px-5 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-sm font-bold transition-all shadow-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Printer className="w-4 h-4" /> In Sổ
+                </button>
+              </div>
             </div>
           </div>
 
-          {missingDatesInRange.length > 0 && (
-            <div className="p-3.5 bg-amber-500/10 border border-amber-500/20 rounded-2xl text-xs text-amber-700 dark:text-amber-400 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-amber-500 shrink-0" />
-                <span>
-                  Kỳ kê khai từ <strong>{format(parseISO(fromDate), 'dd/MM/yyyy')}</strong> đến <strong>{format(parseISO(toDate), 'dd/MM/yyyy')}</strong> còn <strong>{missingDatesInRange.length}</strong> ngày chưa đối soát đủ dữ liệu.
-                </span>
-              </div>
-              
-            </div>
-          )}
-
+          {/* 4. BẢNG SỔ DOANH THU BÁN HÀNG S1a-HKD */}
           <div className="bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-2xl overflow-hidden overflow-x-auto">
             <table className="w-full text-left border-collapse min-w-[600px]">
               <thead>
                 <tr>
                   <th colSpan={3} className="px-6 py-4 text-center bg-black/5 dark:bg-white/5">
                     <h4 className="font-bold text-lg">SỔ DOANH THU BÁN HÀNG HÓA, DỊCH VỤ</h4>
-                    <p className="text-sm font-normal text-gray-500">Kỳ kê khai: Từ {format(parseISO(fromDate), 'dd/MM/yyyy')} đến {format(parseISO(toDate), 'dd/MM/yyyy')}</p>
+                    <p className="text-sm font-normal text-gray-500">
+                      Kỳ kê khai:{' '}
+                      {isSelectedRangeValid
+                        ? `Từ ${format(parseISO(fromDate), 'dd/MM/yyyy')} đến ${format(parseISO(toDate), 'dd/MM/yyyy')}`
+                        : 'Vui lòng chọn khoảng ngày hợp lệ'}
+                    </p>
                   </th>
                 </tr>
                 <tr className="bg-black/10 dark:bg-white/10 text-gray-700 dark:text-gray-300 text-xs uppercase tracking-wider">
@@ -804,33 +1014,47 @@ export const TaxReportView = ({ invoices, isInvoicesReady = true, currentUser, o
                 </tr>
               </thead>
               <tbody className="divide-y divide-black/5 dark:divide-white/5">
-                {dailyData.length === 0 ? (
+                {isLoading ? (
                   <tr>
                     <td colSpan={3} className="px-6 py-8 text-center text-gray-500 italic">
-                      Không có dữ liệu doanh thu trong khoảng thời gian này
+                      Đang tải sổ doanh thu...
+                    </td>
+                  </tr>
+                ) : dailyData.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="px-6 py-8 text-center text-gray-500 italic">
+                      Vui lòng chọn khoảng ngày hợp lệ (không vượt quá hôm nay)
                     </td>
                   </tr>
                 ) : (
                   <>
-                    {dailyData.map((d, i) => (
-                      <tr key={i} className="hover:bg-black/5 dark:hover:bg-white/5 transition-colors">
-                        <td className="px-6 py-3 text-sm font-bold">
-                          {format(d.date, 'dd/MM/yyyy')}
-                        </td>
+                    {dailyData.map(d => (
+                      <tr key={d.dateStr} className="hover:bg-black/5 dark:hover:bg-white/5 transition-colors">
+                        <td className="px-6 py-3 text-sm font-bold">{format(d.date, 'dd/MM/yyyy')}</td>
                         <td className="px-6 py-3 text-sm text-gray-600 dark:text-gray-400">
                           Doanh thu dịch vụ ăn uống
                         </td>
-                        <td className="px-6 py-3 text-right font-mono font-bold text-emerald-600 dark:text-emerald-500">
+                        <td
+                          className={cn(
+                            'px-6 py-3 text-right font-mono font-bold',
+                            d.revenue > 0
+                              ? 'text-emerald-600 dark:text-emerald-500'
+                              : 'text-gray-400 dark:text-gray-500'
+                          )}
+                        >
                           {d.revenue.toLocaleString('vi-VN')}đ
                         </td>
                       </tr>
                     ))}
                     <tr className="bg-emerald-500/10">
-                      <td colSpan={2} className="px-6 py-4 text-sm font-bold text-right uppercase text-emerald-700 dark:text-emerald-400">
-                        Tổng cộng
+                      <td
+                        colSpan={2}
+                        className="px-6 py-4 text-sm font-bold text-right uppercase text-emerald-700 dark:text-emerald-400"
+                      >
+                        Tổng cộng ({dailyData.length} ngày)
                       </td>
                       <td className="px-6 py-4 text-right font-mono font-bold text-emerald-600 dark:text-emerald-500 text-lg">
-                        {totalMonthRevenue.toLocaleString('vi-VN')}đ
+                        {totalRangeRevenue.toLocaleString('vi-VN')}đ
                       </td>
                     </tr>
                   </>

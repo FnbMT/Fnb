@@ -4,28 +4,16 @@ import type { Request, Response } from 'express';
 import { adminDb } from './_firebaseAdmin.js';
 import { hashPassword, encryptAes } from './_crypto.js';
 
-const INITIAL_MENU = [
-  { name: 'Cà phê đen', price: 20000, category: 'Cà phê', unit: 'Ly' },
-  { name: 'Cà phê sữa', price: 25000, category: 'Cà phê', unit: 'Ly' },
-  { name: 'Bạc xỉu', price: 30000, category: 'Cà phê', unit: 'Ly' },
-  { name: 'Trà đào cam sả', price: 35000, category: 'Trà', unit: 'Ly' },
-  { name: 'Trà vải', price: 35000, category: 'Trà', unit: 'Ly' },
-  { name: 'Nước cam ép', price: 35000, category: 'Nước ép', unit: 'Ly' },
-  { name: 'Sinh tố bơ', price: 40000, category: 'Sinh tố', unit: 'Ly' }
-];
-
 const INITIAL_TABLES = [
-  { name: 'Bàn 1', area: 'Tầng 1', status: 'available' },
-  { name: 'Bàn 2', area: 'Tầng 1', status: 'available' },
-  { name: 'Bàn 3', area: 'Tầng 1', status: 'available' },
-  { name: 'Bàn 4', area: 'Tầng 1', status: 'available' },
-  { name: 'Bàn 5', area: 'Tầng 1', status: 'available' },
-  { name: 'Bàn 6', area: 'Tầng 2', status: 'available' },
-  { name: 'Bàn 7', area: 'Tầng 2', status: 'available' },
-  { name: 'Bàn 8', area: 'Tầng 2', status: 'available' }
+  { name: 'Bàn 1', status: 'empty', currentOrder: [], orders: [], groupId: null },
+  { name: 'Bàn 2', status: 'empty', currentOrder: [], orders: [], groupId: null },
+  { name: 'Bàn 3', status: 'empty', currentOrder: [], orders: [], groupId: null },
+  { name: 'Bàn 4', status: 'empty', currentOrder: [], orders: [], groupId: null },
+  { name: 'Bàn 5', status: 'empty', currentOrder: [], orders: [], groupId: null },
+  { name: 'Bàn 6', status: 'empty', currentOrder: [], orders: [], groupId: null },
+  { name: 'Bàn 7', status: 'empty', currentOrder: [], orders: [], groupId: null },
+  { name: 'Bàn 8', status: 'empty', currentOrder: [], orders: [], groupId: null }
 ];
-
-const CATEGORIES = ['Tất cả', 'Cà phê', 'Trà', 'Nước ép', 'Sinh tố', 'Đồ ăn vặt', 'Khác'];
 
 export default async function handler(req: any, res: any) {
   if (handleCors(req, res)) return;
@@ -134,14 +122,8 @@ export default async function handler(req: any, res: any) {
         updatedAt: new Date().toISOString()
       });
 
-      // 7. Khởi tạo dữ liệu mẫu cho quán (Thực đơn, Bàn, Cài đặt)
+      // 7. Khởi tạo dữ liệu cơ bản cho quán (Sơ đồ bàn & Cài đặt mặc định; KHÔNG tạo nhóm món và món ăn mẫu)
       const batch = adminDb.batch();
-
-      // Menu
-      for (const item of INITIAL_MENU) {
-        const docRef = adminDb.collection('menu').doc();
-        batch.set(docRef, { ...item, isInventory: false, storeId });
-      }
 
       // Tables
       for (const table of INITIAL_TABLES) {
@@ -149,7 +131,7 @@ export default async function handler(req: any, res: any) {
         batch.set(docRef, { ...table, storeId });
       }
 
-      // Settings
+      // Settings mặc định: Tắt KDS, VAT 0%, cỡ chữ hóa đơn & bếp LỚN ('large'), không tạo nhóm món mẫu
       const settingsDocRef = adminDb.collection('settings').doc();
       batch.set(settingsDocRef, {
         storeId,
@@ -158,11 +140,32 @@ export default async function handler(req: any, res: any) {
         phone: cleanPhone,
         logo: '',
         adminUsername: cleanPhone,
+        kitchenEnabled: false,
         kitchenBellEnabled: true,
-        vatPercent: 8,
+        vatPercent: 0,
         kitchenBillTemplate: 'Mẫu bill bếp mặc định',
         paymentBillTemplate: 'Mẫu bill thanh toán mặc định',
-        menuCategories: CATEGORIES,
+        kitchenTemplate: {
+          showTime: true,
+          showStaffName: true,
+          showStoreAddress: false,
+          showStorePhone: false,
+          showLogo: false,
+          showNote: true,
+          showCustomerInfo: false,
+          fontSize: 'large'
+        },
+        paymentTemplate: {
+          showTime: true,
+          showStaffName: true,
+          showStoreAddress: true,
+          showStorePhone: true,
+          showLogo: true,
+          showNote: true,
+          showCustomerInfo: true,
+          fontSize: 'large'
+        },
+        menuCategories: ['Tất cả'],
         inventoryCategories: ['Nguyên liệu', 'Đồ uống', 'Khác'],
         cashCategories: ['Bán hàng', 'Tiền điện', 'Tiền nước', 'Tiền mặt bằng', 'Nhập hàng', 'Lương nhân viên', 'Khác'],
         customerTypes: [

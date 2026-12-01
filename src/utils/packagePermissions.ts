@@ -25,7 +25,7 @@ export const APP_PACKAGE_TABS: PackageTabDefinition[] = [
   { 
     id: 'reports', 
     label: 'Doanh Thu', 
-    description: 'Báo cáo doanh thu bán hàng theo ca, theo ngày, phương thức thanh toán' 
+    description: 'Báo cáo doanh thu, biểu đồ theo giờ và danh sách hóa đơn bán hàng trong ngày' 
   },
   { 
     id: 'tax_report', 
@@ -82,6 +82,39 @@ export const isTabAllowedInPackage = (
   return true;
 };
 
+export const resolveStorePackage = (
+  store: any,
+  packagesList: StorePackage[] = []
+): StorePackage | undefined => {
+  const list = Array.isArray(packagesList) ? packagesList : [];
+  if (list.length === 0) return undefined;
+
+  const rawPkgId = typeof store?.subscription?.packageId === 'string'
+    ? store.subscription.packageId.trim()
+    : '';
+  const status = store?.subscription?.status;
+
+  if (rawPkgId) {
+    // 1. Khớp chính xác theo ID
+    const exact = list.find(p => p?.id === rawPkgId);
+    if (exact) return exact;
+
+    // 2. Khớp không phân biệt hoa/thường theo ID hoặc tên gói
+    const lower = rawPkgId.toLowerCase();
+    const caseInsensitive = list.find(
+      p => p?.id?.toLowerCase() === lower || p?.name?.trim().toLowerCase() === lower
+    );
+    if (caseInsensitive) return caseInsensitive;
+  }
+
+  // 3. Nếu đang dùng thử hoặc chưa gán packageId rõ ràng -> trả về gói trial
+  if (!rawPkgId || rawPkgId === 'trial' || status === 'trial') {
+    return list.find(p => p?.id === 'trial') || list.find(p => p?.name?.toLowerCase().includes('dùng thử'));
+  }
+
+  return undefined;
+};
+
 export const checkStoreTabPermission = (
   tabId: string,
   currentUser: User | null,
@@ -97,15 +130,7 @@ export const checkStoreTabPermission = (
     return true;
   }
 
-  const store = currentUser?.store;
-  const packageId = store?.subscription?.packageId || 'trial';
-  const list = Array.isArray(packagesList) ? packagesList : [];
-  
-  // Locate package
-  let currentPkg = list.find(p => p?.id === packageId);
-  if (!currentPkg && (packageId === 'trial' || store?.subscription?.status === 'trial')) {
-    currentPkg = list.find(p => p?.id === 'trial');
-  }
+  const currentPkg = resolveStorePackage(currentUser?.store, packagesList);
 
   // Tab chấm công cá nhân của nhân viên phụ thuộc vào tính năng attendance của gói
   if (tabId === 'my_payroll') {

@@ -5,7 +5,7 @@ import { format, isSameDay, isSameMonth, isSameYear, parseISO, startOfMonth, end
 import { cn } from '../lib/utils';
 import * as XLSX from 'xlsx';
 import { db } from '../lib/firebase';
-import { collection, query, where, getDocs, getDocsFromServer, orderBy, limit, startAfter, doc, getDoc, QueryDocumentSnapshot, onSnapshot, writeBatch, updateDoc, Query, runTransaction, getDocFromServer } from 'firebase/firestore';
+import { collection, query, where, getDocs, getDocsFromServer, orderBy, limit, startAfter, doc, getDoc, QueryDocumentSnapshot, QuerySnapshot, DocumentData, onSnapshot, writeBatch, updateDoc, Query, runTransaction, getDocFromServer } from 'firebase/firestore';
 import { getDateRangeIso, getVietnamBusinessDate, getVietnamYesterdayDate, getVietnamDayBoundariesIso } from '../utils/firestoreDateHelper';
 import { calculateInvoiceCost, calculateInvoiceCostSnapshot, isCostExplicitlyVerified } from '../utils/costHelper';
 import { isCashPayment, isReconciledDailyStat } from '../utils/reportDataIntegrity';
@@ -227,7 +227,9 @@ const buildLogQuery = (
 export const SummaryView = ({ 
   invoices, 
   isInvoicesReady = true,
+  isCashReady,
   todaySourceEnabled = false,
+  onTodayContextChange,
   inventoryLogs, 
   cashTransactions, 
   payrollRecords, 
@@ -248,7 +250,9 @@ export const SummaryView = ({
 }: { 
   invoices: Invoice[], 
   isInvoicesReady?: boolean,
+  isCashReady?: boolean,
   todaySourceEnabled?: boolean,
+  onTodayContextChange?: (ctx: { includesToday: boolean; tabNeedsCash: boolean }) => void,
   inventoryLogs: InventoryTransaction[],
   cashTransactions: CashTransaction[],
   payrollRecords: PayrollRecord[],
@@ -395,7 +399,15 @@ export const SummaryView = ({
   const [isLoadingHistorical, setIsLoadingHistorical] = useState(false);
   const needsInv = activeTab === 'sales' || activeTab === 'items' || activeTab === 'financial';
   const needsCash = activeTab === 'cash' || activeTab === 'financial';
-  const usesParentToday = todaySourceEnabled && getExpectedPeriodDates(dateFilter, filterType, todayVietnam).includes(todayVietnam);
+  const effectiveNeedsCash = (isAdminOrManager && filterType === 'day') || needsCash;
+  const effectiveCashReady = isCashReady ?? isInvoicesReady;
+  const periodIncludesToday = getExpectedPeriodDates(dateFilter, filterType, todayVietnam).includes(todayVietnam);
+  const usesParentToday = todaySourceEnabled && periodIncludesToday;
+
+  useEffect(() => {
+    onTodayContextChange?.({ includesToday: periodIncludesToday, tabNeedsCash: needsCash });
+  }, [periodIncludesToday, needsCash, onTodayContextChange]);
+
   const [reportError, setReportError] = useState('');
   const [payrollDataReady, setPayrollDataReady] = useState(false);
   const [isSavingCash, setIsSavingCash] = useState(false);
@@ -421,21 +433,28 @@ export const SummaryView = ({
   const [statsLoaded, setStatsLoaded] = useState(false);
   const [statsPeriodKey, setStatsPeriodKey] = useState('');
   const [statsFailed, setStatsFailed] = useState(false);
+  const parentTodaySourcesReady = !usesParentToday || (isInvoicesReady && (!effectiveNeedsCash || effectiveCashReady));
   const reportDataReady = Boolean(
     filterType === 'day'
       ? (rawScope.periodKey === periodKey && rawScope.isFullPeriod &&
           (!needsInv || rawScope.invoicesConfirmed) &&
-          (!needsCash || rawScope.cashConfirmed) && (!usesParentToday || isInvoicesReady))
+          (!effectiveNeedsCash || rawScope.cashConfirmed) && parentTodaySourcesReady)
       : (statsLoaded && (dailyStatsReady || statsFailed) &&
           (!needsInv || rawScope.invoicesConfirmed) &&
-          (!needsCash || rawScope.cashConfirmed) && (!usesParentToday || isInvoicesReady))
+          (!effectiveNeedsCash || rawScope.cashConfirmed) && parentTodaySourcesReady)
   );
   const [supplemental, setSupplemental] = useState<{ key: string; invoices: Invoice[]; cash: CashTransaction[]; invoiceDays: string[]; cashDays: string[] }>({ key: '', invoices: [], cash: [], invoiceDays: [], cashDays: [] });
   const [isExporting, setIsExporting] = useState(false);
   const exportLock = useRef(false);
   const pageLocks = useRef(new Set<string>());
-  const detailNeeds = { invoices: filterType === 'day' || needsInv, cash: filterType === 'day' || needsCash,
-    todayReady: !usesParentToday || isInvoicesReady || (invoices && invoices.length > 0) };
+  const detailNeeds = {
+    invoices: filterType === 'day' || needsInv,
+    cash: effectiveNeedsCash,
+    todayReady: !usesParentToday || (
+      (isInvoicesReady || (invoices && invoices.length > 0)) &&
+      (!effectiveNeedsCash || effectiveCashReady || (cashTransactions && cashTransactions.length > 0))
+    )
+  };
   const detailNeedsRef = useRef(detailNeeds);
   detailNeedsRef.current = detailNeeds;
   const detailController = useRef<{ ensure: (invoices: boolean, cash: boolean) => void } | null>(null);
@@ -465,7 +484,7 @@ export const SummaryView = ({
     const storeId = currentUser?.storeId;
     const map = new Map<string, CashTransaction>();
     historicalCash.forEach(c => {
-      if ((!storeId || c.storeId === storeId) && !(isInvoicesReady && (c.businessDate || getVietnamBusinessDate(c.date)) === todayVietnam) && !(supplemental.key === periodKey && supplemental.cashDays.includes(c.businessDate || getVietnamBusinessDate(c.date)))) map.set(c.id, c);
+      if ((!storeId || c.storeId === storeId) && !(effectiveCashReady && (c.businessDate || getVietnamBusinessDate(c.date)) === todayVietnam) && !(supplemental.key === periodKey && supplemental.cashDays.includes(c.businessDate || getVietnamBusinessDate(c.date)))) map.set(c.id, c);
     });
     if (supplemental.key === periodKey) supplemental.cash.forEach(c => { if (c.storeId === storeId) map.set(c.id, c); });
     (cashTransactions || []).forEach(c => {
@@ -473,10 +492,10 @@ export const SummaryView = ({
       const confirmedRaw = (rawScope.periodKey === periodKey && rawScope.cashConfirmed
         && day >= rawScope.cashStartDay && day <= rawScope.cashEndDay)
         || (supplemental.key === periodKey && supplemental.cashDays.includes(day));
-      if ((!storeId || c.storeId === storeId) && (isInvoicesReady || !confirmedRaw)) map.set(c.id, c);
+      if ((!storeId || c.storeId === storeId) && (effectiveCashReady || !confirmedRaw)) map.set(c.id, c);
     });
     return Array.from(map.values());
-  }, [historicalCash, cashTransactions, currentUser?.storeId, supplemental, periodKey, isInvoicesReady, todayVietnam, rawScope]);
+  }, [historicalCash, cashTransactions, currentUser?.storeId, supplemental, periodKey, effectiveCashReady, todayVietnam, rawScope]);
 
   const allInventoryLogs = useMemo(() => {
     const storeId = currentUser?.storeId;
@@ -570,15 +589,29 @@ export const SummaryView = ({
       const target = source === 'invoices' ? buildInvoiceQuery(currentUser.storeId, filterType, dateFilter, startIso, endExclusiveIso, 'legacy', true, cursor, pageSize)
         : source === 'cash_transactions' ? buildCashQuery(currentUser.storeId, filterType, dateFilter, startIso, endExclusiveIso, 'legacy', true, cursor, pageSize)
         : buildLogQuery(currentUser.storeId, startIso, endExclusiveIso, cursor, pageSize);
-      const snapshot = await getDocsFromServer(target);
-      if (key !== currentPeriodRef.current || requestId !== activeRequestId.current) return;
-      if (snapshot.metadata.hasPendingWrites) throw new Error('Chứng từ đang chờ lưu. Vui lòng đợi đồng bộ.');
-      const rows = snapshot.docs.map(d => ({ ...d.data(), id: d.id }));
-      const merge = (previous: any[]) => Array.from(new Map([...previous, ...rows].map(row => [row.id, row])).values()).sort((x: any, y: any) => String(y.date || '').localeCompare(String(x.date || '')));
-      const last = snapshot.docs[snapshot.docs.length - 1] || null, more = snapshot.size >= pageSize;
-      if (source === 'invoices') { setHistoricalInvoices(merge); setLastInvoiceDoc(last); setHasMoreInvoices(more); }
-      else if (source === 'cash_transactions') { setHistoricalCash(merge); setLastCashDoc(last); setHasMoreCash(more); }
-      else { setHistoricalLogs(merge); setLastLogDoc(last); setHasMoreLogs(more); }
+      try {
+        const snapshot = await getDocsFromServer(target);
+        if (key !== currentPeriodRef.current || requestId !== activeRequestId.current) return;
+        if (snapshot.metadata.hasPendingWrites) throw new Error('Chứng từ đang chờ lưu. Vui lòng đợi đồng bộ.');
+        const rows = snapshot.docs.map(d => ({ ...d.data(), id: d.id }));
+        const merge = (previous: any[]) => Array.from(new Map([...previous, ...rows].map(row => [row.id, row])).values()).sort((x: any, y: any) => String(y.date || '').localeCompare(String(x.date || '')));
+        const last = snapshot.docs[snapshot.docs.length - 1] || null, more = snapshot.size >= pageSize;
+        if (source === 'invoices') { setHistoricalInvoices(merge); setLastInvoiceDoc(last); setHasMoreInvoices(more); }
+        else if (source === 'cash_transactions') { setHistoricalCash(merge); setLastCashDoc(last); setHasMoreCash(more); }
+        else { setHistoricalLogs(merge); setLastLogDoc(last); setHasMoreLogs(more); }
+      } catch (innerErr: any) {
+        if (innerErr?.code !== 'failed-precondition' && !String(innerErr?.message || '').includes('requires an index')) {
+          throw innerErr;
+        }
+        const dates = getExpectedPeriodDates(dateFilter, filterType, todayVietnam).filter(d => d <= todayVietnam);
+        if (!dates.length) return;
+        const allRows = (await fetchDateRangeRows<any>(source, currentUser.storeId, dates[0], dates[dates.length - 1]))
+          .sort((x: any, y: any) => String(y.date || '').localeCompare(String(x.date || '')));
+        if (key !== currentPeriodRef.current || requestId !== activeRequestId.current) return;
+        if (source === 'invoices') { setHistoricalInvoices(allRows); setLastInvoiceDoc(null); setHasMoreInvoices(false); }
+        else if (source === 'cash_transactions') { setHistoricalCash(allRows); setLastCashDoc(null); setHasMoreCash(false); }
+        else { setHistoricalLogs(allRows); setLastLogDoc(null); setHasMoreLogs(false); }
+      }
       setReportError('');
     } catch (error) {
       if (key === currentPeriodRef.current && requestId === activeRequestId.current) setReportError(error instanceof Error ? error.message : 'Không thể tải tiếp chứng từ.');
@@ -666,8 +699,20 @@ export const SummaryView = ({
   }, [invoiceSearch, periodKey, activeTab, hasMoreInvoices]);
 
   // 1. Lắng nghe daily_stats theo kỳ đã chọn (Độc lập khỏi activeTab để không bao giờ bị hủy/tải lại khi chuyển tab)
+  // TỐI ƯU READS: Bỏ qua listener daily_stats khi:
+  // - Tài khoản không phải Admin/Manager (không hiển thị thẻ KPI tổng hợp), HOẶC
+  // - Đang xem riêng ngày hôm nay và nguồn chứng từ live hôm nay từ App đã bật (100% chỉ tiêu tính từ raw live, cắt bỏ fan-out reads mỗi lần thanh toán đơn mới)
   useEffect(() => {
     if (!currentUser?.storeId) return;
+    const isViewingLiveToday = filterType === 'day' && dateFilter.slice(0, 10) === todayVietnam && Boolean(todaySourceEnabled);
+    if (!isAdminOrManager || isViewingLiveToday) {
+      setDailyStats([]);
+      setStatsPeriodKey(periodKey);
+      setDailyStatsReady(true);
+      setStatsLoaded(true);
+      setStatsFailed(false);
+      return;
+    }
     const storeId = currentUser.storeId;
     let disposed = false;
 
@@ -727,7 +772,7 @@ export const SummaryView = ({
       console.warn('Không thể khởi tạo query daily_stats trong SummaryView:', statsErr);
       if (!disposed) { setStatsFailed(true); setStatsLoaded(true); }
     }
-  }, [currentUser?.storeId, dateFilter, filterType]);
+  }, [currentUser?.storeId, dateFilter, filterType, isAdminOrManager, todayVietnam, todaySourceEnabled, periodKey]);
 
   // Giữ nguồn TOÀN KỲ đã mở cho tới khi đổi kỳ/rời màn hình.
   // Đổi sales/items/financial không hủy và tải lại cùng nguồn; không có query 30 dòng
@@ -737,8 +782,8 @@ export const SummaryView = ({
     let disposed = false;
     const current = () => !disposed && requestId === activeRequestId.current && periodKey === currentPeriodRef.current;
     const sources = {
-      invoices: { requested: false, confirmed: false, stop: undefined as (() => void) | undefined, error: '' },
-      cash: { requested: false, confirmed: false, stop: undefined as (() => void) | undefined, error: '' },
+      invoices: { requested: false, confirmed: false, fullLoaded: false, stop: undefined as (() => void) | undefined, error: '' },
+      cash: { requested: false, confirmed: false, fullLoaded: false, stop: undefined as (() => void) | undefined, error: '' },
     };
     pageLocks.current.clear();
     setIsLoadingMoreInvoices(false); setIsLoadingMoreCash(false); setIsLoadingMoreLogs(false);
@@ -773,12 +818,12 @@ export const SummaryView = ({
       const isDay = filterType === 'day';
       setRawScope({ periodKey,
         invoicesConfirmed: sources.invoices.confirmed,
-        invoicesStartDay: sources.invoices.requested && isDay ? first : '',
-        invoicesEndDay: sources.invoices.requested && isDay ? last : '',
+        invoicesStartDay: sources.invoices.requested && (isDay || sources.invoices.fullLoaded) ? first : '',
+        invoicesEndDay: sources.invoices.requested && (isDay || sources.invoices.fullLoaded) ? last : '',
         cashConfirmed: sources.cash.confirmed,
-        cashStartDay: sources.cash.requested && isDay ? first : '',
-        cashEndDay: sources.cash.requested && isDay ? last : '',
-        isFullPeriod: isDay && (sources.invoices.requested || sources.cash.requested) });
+        cashStartDay: sources.cash.requested && (isDay || sources.cash.fullLoaded) ? first : '',
+        cashEndDay: sources.cash.requested && (isDay || sources.cash.fullLoaded) ? last : '',
+        isFullPeriod: (isDay && (sources.invoices.requested || sources.cash.requested)) || (sources.invoices.fullLoaded && sources.cash.fullLoaded) });
       const reqInvoices = typeof detailNeedsRef !== 'undefined' && detailNeedsRef ? detailNeedsRef.current.invoices : (typeof detailNeeds !== 'undefined' ? detailNeeds.invoices : (filterType === 'day' || activeTab === 'sales' || activeTab === 'items' || activeTab === 'financial'));
       const reqCash = typeof detailNeedsRef !== 'undefined' && detailNeedsRef ? detailNeedsRef.current.cash : (typeof detailNeeds !== 'undefined' ? detailNeeds.cash : (filterType === 'day' || activeTab === 'cash' || activeTab === 'financial'));
       const reqTodayReady = typeof detailNeedsRef !== 'undefined' && detailNeedsRef ? detailNeedsRef.current.todayReady : (typeof detailNeeds !== 'undefined' ? detailNeeds.todayReady : true);
@@ -811,6 +856,7 @@ export const SummaryView = ({
             }, error => fail('invoices', error));
           } else {
             // Phân trang danh sách chi tiết (30 dòng đầu) khi xem theo kỳ tháng / năm
+            // Tự động fallback an toàn nếu Composite Index chưa được khởi tạo trên Firebase
             const { startIso, endExclusiveIso } = getDateRangeIso(dateFilter, filterType);
             const q = buildInvoiceQuery(storeId, filterType, dateFilter, startIso, endExclusiveIso, 'legacy', true, null, 30);
             getDocsFromServer(q).then(snapshot => {
@@ -824,7 +870,29 @@ export const SummaryView = ({
               sources.invoices.error = '';
               update();
               publishSourceError();
-            }).catch(error => fail('invoices', error));
+            }).catch(async (error: any) => {
+              if (!current()) return;
+              const isMissingIndex = error?.code === 'failed-precondition' || String(error?.message || '').includes('requires an index');
+              if (!isMissingIndex) {
+                fail('invoices', error);
+                return;
+              }
+              try {
+                const fallbackRows = (await fetchDateRangeRows<Invoice>('invoices', storeId, first, last))
+                  .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+                if (!current()) return;
+                setHistoricalInvoices(fallbackRows);
+                setLastInvoiceDoc(null);
+                setHasMoreInvoices(false);
+                sources.invoices.fullLoaded = true;
+                sources.invoices.confirmed = true;
+                sources.invoices.error = '';
+                update();
+                publishSourceError();
+              } catch (fallbackErr: any) {
+                fail('invoices', fallbackErr instanceof Error ? fallbackErr : new Error(String(fallbackErr)));
+              }
+            });
           }
         }
         if (cash && !sources.cash.requested) {
@@ -841,6 +909,7 @@ export const SummaryView = ({
             }, error => fail('cash', error));
           } else {
             // Phân trang danh sách chi tiết (30 dòng đầu) khi xem theo kỳ tháng / năm
+            // Tự động fallback an toàn nếu Composite Index chưa được khởi tạo trên Firebase
             const { startIso, endExclusiveIso } = getDateRangeIso(dateFilter, filterType);
             const q = buildCashQuery(storeId, filterType, dateFilter, startIso, endExclusiveIso, 'legacy', true, null, 30);
             getDocsFromServer(q).then(snapshot => {
@@ -854,7 +923,29 @@ export const SummaryView = ({
               sources.cash.error = '';
               update();
               publishSourceError();
-            }).catch(error => fail('cash', error));
+            }).catch(async (error: any) => {
+              if (!current()) return;
+              const isMissingIndex = error?.code === 'failed-precondition' || String(error?.message || '').includes('requires an index');
+              if (!isMissingIndex) {
+                fail('cash', error);
+                return;
+              }
+              try {
+                const fallbackRows = (await fetchDateRangeRows<CashTransaction>('cash_transactions', storeId, first, last))
+                  .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+                if (!current()) return;
+                setHistoricalCash(fallbackRows);
+                setLastCashDoc(null);
+                setHasMoreCash(false);
+                sources.cash.fullLoaded = true;
+                sources.cash.confirmed = true;
+                sources.cash.error = '';
+                update();
+                publishSourceError();
+              } catch (fallbackErr: any) {
+                fail('cash', fallbackErr instanceof Error ? fallbackErr : new Error(String(fallbackErr)));
+              }
+            });
           }
         }
         update();
@@ -979,16 +1070,39 @@ export const SummaryView = ({
       );
     }
 
-    const unsub = onSnapshot(payrollQuery, { includeMetadataChanges: true }, snapshot => {
+    let fallbackUnsub: (() => void) | undefined;
+    const handleSnap = (snapshot: QuerySnapshot<DocumentData>) => {
       if (disposed) return;
-      const rows = snapshot.docs.map(d => ({ ...d.data(), id: d.id } as PayrollRecord));
-      setPeriodPayrolls(rows.filter(p => filterType === 'year' ? p.month.slice(0, 4) === dateFilter.slice(0, 4) : p.month === dateFilter.slice(0, 7)));
+      const rows = snapshot.docs
+        .map(d => ({ ...d.data(), id: d.id } as PayrollRecord))
+        .filter(p => (filterType === 'year' ? p.month.slice(0, 4) === dateFilter.slice(0, 4) : p.month === dateFilter.slice(0, 7)))
+        .sort((a, b) => (b.month || '').localeCompare(a.month || ''));
+      setPeriodPayrolls(rows);
       setPayrollDataReady(!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites);
-    }, (err) => {
+    };
+
+    const unsub = onSnapshot(payrollQuery, { includeMetadataChanges: true }, handleSnap, (err: any) => {
+      if (disposed) return;
+      if (err?.code === 'failed-precondition' || String(err?.message || '').includes('requires an index')) {
+        fallbackUnsub = onSnapshot(
+          query(collection(db, 'payroll_records'), where('storeId', '==', storeId)),
+          { includeMetadataChanges: true },
+          handleSnap,
+          (fbErr) => {
+            console.warn('Lỗi tải payroll fallback trong Summary:', fbErr);
+            if (!disposed) setPayrollDataReady(false);
+          }
+        );
+        return;
+      }
       console.warn('Lỗi tải payroll trong Summary:', err);
-      if (!disposed) setPayrollDataReady(false);
+      setPayrollDataReady(false);
     });
-    return () => { disposed = true; unsub(); };
+    return () => {
+      disposed = true;
+      unsub();
+      fallbackUnsub?.();
+    };
   }, [currentUser?.storeId, dateFilter, filterType, activeTab, financialCostBasis]);
 
   // 1. Toàn bộ hóa đơn thuộc kỳ được chọn của cửa hàng (KHÔNG bị lọc bởi ô tìm kiếm) dùng để tính toán số liệu, KPI, COGS
@@ -1260,9 +1374,13 @@ export const SummaryView = ({
   const sourceCoverage = useMemo(() => {
     const invoiceDays = new Set<string>(), cashDays = new Set<string>();
     for (const day of expectedReportDates) {
-      if (day === todayVietnam && (todaySourceEnabled || isInvoicesReady || periodInvoices.length > 0 || (invoices && invoices.length > 0))) {
-        invoiceDays.add(day);
-        cashDays.add(day);
+      if (day === todayVietnam) {
+        if ((todaySourceEnabled && isInvoicesReady) || (invoices && invoices.length > 0)) {
+          invoiceDays.add(day);
+        }
+        if ((todaySourceEnabled && effectiveCashReady) || (cashTransactions && cashTransactions.length > 0)) {
+          cashDays.add(day);
+        }
       }
       if (rawScope.periodKey === periodKey) {
         if (rawScope.invoicesConfirmed && day >= rawScope.invoicesStartDay && day <= rawScope.invoicesEndDay) invoiceDays.add(day);
@@ -1274,7 +1392,7 @@ export const SummaryView = ({
       supplemental.cashDays.forEach(day => cashDays.add(day));
     }
     return { invoiceDays, cashDays };
-  }, [expectedReportDates, todayVietnam, isInvoicesReady, rawScope, periodKey, supplemental, todaySourceEnabled, periodInvoices.length, invoices]);
+  }, [expectedReportDates, todayVietnam, isInvoicesReady, effectiveCashReady, rawScope, periodKey, supplemental, todaySourceEnabled, invoices, cashTransactions]);
   const rawReport = useMemo(() => aggregateReportDays(currentUser?.storeId || '', expectedReportDates, periodInvoices, sourcePeriodCash, sourceCoverage),
     [currentUser?.storeId, expectedReportDates, periodInvoices, sourcePeriodCash, sourceCoverage]);
   const sourceMismatch = [...rawReport.receiptIssues].map(([day, issue]) => `${day} · ${issue}`).join('\n');
@@ -1432,6 +1550,7 @@ export const SummaryView = ({
 
     // Đánh giá trạng thái xác nhận theo từng chỉ tiêu độc lập cho từng ngày
     const isDayRevenueConfirmed = (d: string) => {
+      if (d === todayVietnam && usesParentToday) return Boolean(isInvoicesReady && rawReport.invoiceDays.has(d));
       if (isDayInRawInvoices(d)) return rawReport.invoiceDays.has(d);
       if (d === todayVietnam) return isInvoicesReady;
       const srv = statsByDate.get(d);
@@ -1439,8 +1558,9 @@ export const SummaryView = ({
     };
 
     const isDayExpenseConfirmed = (d: string) => {
+      if (d === todayVietnam && usesParentToday) return Boolean(effectiveCashReady && rawReport.cashDays.has(d));
       if (isDayInRawCash(d)) return rawReport.cashDays.has(d);
-      if (d === todayVietnam) return isInvoicesReady;
+      if (d === todayVietnam) return effectiveCashReady;
       const srv = statsByDate.get(d);
       return Boolean(srv && !(srv as any)._fromCache && dailyStatsReady && reconciledSource(srv, 'cash'));
     };
@@ -1570,7 +1690,7 @@ export const SummaryView = ({
           && !hasMoreInvoices
           && !hasMoreCash
           && (isViewingTodayOnly
-            ? Boolean(todaySourceEnabled && isInvoicesReady && rawReport.invoiceDays.has(todayVietnam) && rawReport.cashDays.has(todayVietnam))
+            ? Boolean(todaySourceEnabled && isInvoicesReady && effectiveCashReady && rawReport.invoiceDays.has(todayVietnam) && rawReport.cashDays.has(todayVietnam))
             : Boolean(rawScope.periodKey === periodKey && rawScope.isFullPeriod && rawScope.invoicesConfirmed && rawScope.cashConfirmed));
 
         const sources = canReuseConfirmedMemory

@@ -369,7 +369,7 @@ export const ShiftView = ({
                         return;
                       }
                       if(await onCloseShift(0)!==true)return;
-                      if (currentUser?.requiresAttendance) {
+                      if (currentUser?.requiresAttendance && isAttendanceAllowed) {
                         setShowCheckoutReminder(true);
                       }
                     } else {
@@ -640,7 +640,7 @@ export const ShiftView = ({
                   }
                   if(await onCloseShift(cashAmount)!==true)return;
                   setShowCloseModal(false);
-                  if (currentUser?.requiresAttendance) {
+                  if (currentUser?.requiresAttendance && isAttendanceAllowed) {
                     setShowCheckoutReminder(true);
                   }
                 }}

@@ -70,8 +70,11 @@ export default async function handler(req: any, res: any) {
     }
 
     let rawStoreCode = match[1].trim();
+    let requestedPkgCode = match[2] ? match[2].trim().toLowerCase() : '';
+    const requestedDuration = match[3] ? Number(match[3]) : 0;
     if (rawStoreCode.toUpperCase() === 'SEVQR' && match[2]) {
       rawStoreCode = match[2].trim();
+      requestedPkgCode = match[3] ? match[3].trim().toLowerCase() : '';
     }
     const storeCode = rawStoreCode.toLowerCase();
 
@@ -90,40 +93,57 @@ export default async function handler(req: any, res: any) {
     const storeId = storeDoc.id;
     const storeData = storeDoc.data();
 
-    // 5. Tính toán gói cước và thời hạn dựa trên số tiền thực nhận (Chống gian lận nội dung)
+    // 5. Tính toán gói cước và thời hạn dựa trên số tiền thực nhận + mã gói khách chọn (Chống gian lận nội dung)
     const pkgsSnapshot = await adminDb.collection('packages').get();
     let matchedPackageId = 'pro';
+    let matchedPrice = -1;
     let durationMonths = 0;
     let foundPricingMatch = false;
     let minPackagePrice = Infinity;
+    let minPackageId = 'basic';
 
-    // Quét toàn bộ bảng giá các gói để tìm mức giá khớp hoặc gần nhất với số tiền chuyển
+    const evaluateCandidate = (pkgId: string, price: number, months: number) => {
+      if (typeof price !== 'number' || price <= 0 || !months) return;
+      if (price < minPackagePrice) {
+        minPackagePrice = price;
+        minPackageId = pkgId;
+      }
+      if (amount < price) return;
+
+      const isRequestedPkg = Boolean(requestedPkgCode && pkgId.toLowerCase() === requestedPkgCode);
+      const isCurrentMatchedRequested = Boolean(requestedPkgCode && matchedPackageId.toLowerCase() === requestedPkgCode);
+      const isRequestedMonths = Boolean(requestedDuration > 0 && months === requestedDuration);
+
+      const shouldSelect =
+        !foundPricingMatch ||
+        // Ưu tiên 1: Nếu khách ghi rõ mã gói trong nội dung CK và chuyển ĐỦ tiền cho đúng kỳ hạn của gói đó
+        (isRequestedPkg && !isCurrentMatchedRequested && amount >= price) ||
+        // Ưu tiên 2: Nếu cùng trạng thái khớp mã gói, chọn mức giá cao nhất <= số tiền thực nhận (tránh gán nhầm Pro 3tr vào Basic 1tr cùng 12 tháng)
+        (isRequestedPkg === isCurrentMatchedRequested && (
+          price > matchedPrice ||
+          (price === matchedPrice && (isRequestedMonths || months > durationMonths))
+        ));
+
+      if (shouldSelect) {
+        matchedPackageId = pkgId;
+        matchedPrice = price;
+        durationMonths = months;
+        foundPricingMatch = true;
+      }
+    };
+
+    // Quét toàn bộ bảng giá các gói thương mại
     pkgsSnapshot.forEach(docSnap => {
       const pkg = docSnap.data();
       const pkgId = docSnap.id;
+      if (pkgId === 'trial') return;
 
-      if (pkg.pricing && Array.isArray(pkg.pricing)) {
+      if (pkg.pricing && Array.isArray(pkg.pricing) && pkg.pricing.length > 0) {
         pkg.pricing.forEach((opt: any) => {
-          if (typeof opt.price === 'number' && opt.price > 0 && opt.price < minPackagePrice) {
-            minPackagePrice = opt.price;
-          }
-          if (amount >= opt.price && opt.durationMonths) {
-            if (!foundPricingMatch || opt.durationMonths > durationMonths) {
-              matchedPackageId = pkgId;
-              durationMonths = opt.durationMonths;
-              foundPricingMatch = true;
-            }
-          }
+          evaluateCandidate(pkgId, Number(opt.price), Number(opt.durationMonths));
         });
       } else if (pkg.price) {
-        if (typeof pkg.price === 'number' && pkg.price > 0 && pkg.price < minPackagePrice) {
-          minPackagePrice = pkg.price;
-        }
-        if (amount >= pkg.price) {
-          matchedPackageId = pkgId;
-          durationMonths = pkg.durationMonths || 1;
-          foundPricingMatch = true;
-        }
+        evaluateCandidate(pkgId, Number(pkg.price), Number(pkg.durationMonths || 1));
       }
     });
 
@@ -131,10 +151,11 @@ export default async function handler(req: any, res: any) {
       minPackagePrice = 99000;
     }
 
-    // Nếu không khớp với bất kỳ bảng giá nào, chỉ tính duration khi amount >= minPackagePrice
+    // Nếu không khớp với bất kỳ bảng giá nào, chỉ tính duration theo gói thấp nhất khi amount >= minPackagePrice
     if (!foundPricingMatch) {
       const calculatedMonths = Math.floor(amount / minPackagePrice);
       if (calculatedMonths >= 1) {
+        matchedPackageId = minPackageId;
         durationMonths = Math.min(calculatedMonths, 24);
         foundPricingMatch = true;
       } else {

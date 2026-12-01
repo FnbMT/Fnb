@@ -4,7 +4,7 @@ import { Store, Settings, LogOut, Package as PackageIcon, Edit2, CheckCircle2, X
 import { db, storage } from '../lib/firebase';
 import { ref, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
 import { CurrencyInput } from './CurrencyInput';
-import { collection, getDocs, getDoc, updateDoc, doc, deleteDoc, setDoc, query, where } from 'firebase/firestore';
+import { collection, getDocs, getDocsFromServer, getDoc, updateDoc, doc, deleteDoc, setDoc, query, where } from 'firebase/firestore';
 import { cn } from '../lib/utils';
 import { StorePackage, StorePackageFeatures, StorePackagePricing } from '../types';
 import { isTabAllowedInPackage } from '../utils/packagePermissions';
@@ -74,7 +74,7 @@ interface StoreTenant {
   };
 }
 
-export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
+export const SuperAdminView = ({ onLogout, onPackagesUpdated }: { onLogout: () => void; onPackagesUpdated?: (pkgs: StorePackage[]) => void }) => {
   const [activeTab, setActiveTab] = useState<'stores' | 'packages' | 'settings' | 'app_updates'>('stores');
   const [appUpdateTab, setAppUpdateTab] = useState<'android' | 'ios'>('android');
   
@@ -359,8 +359,8 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
       
       setStores(storesWithStats);
 
-      // Load Packages (or default if none)
-      const pkgsSnapshot = await getDocs(collection(db, 'packages'));
+      // Load Packages (ưu tiên đọc trực tiếp từ máy chủ để tránh bộ nhớ đệm cũ)
+      const pkgsSnapshot = await getDocsFromServer(collection(db, 'packages')).catch(() => getDocs(collection(db, 'packages')));
       if (pkgsSnapshot.empty) {
         const defaultPackages: StorePackage[] = [
           {
@@ -429,10 +429,12 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
           await setDoc(doc(db, 'packages', pkg.id), pkg);
         }
         setPackages(defaultPackages);
+        onPackagesUpdated?.(defaultPackages);
         setEditingTrialDays(defaultPackages.find(p => p.id === 'trial')?.trialDays || 14);
       } else {
         const loadedPackages = pkgsSnapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as StorePackage));
         setPackages(loadedPackages);
+        onPackagesUpdated?.(loadedPackages);
         setEditingTrialDays(loadedPackages.find(p => p.id === 'trial')?.trialDays || 14);
       }
     } catch (error) {
@@ -461,7 +463,13 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
       const q = query(usersRef, where('storeId', '==', store.id), where('role', '==', 'admin'));
       const userSnapshot = await getDocs(q);
       if (!userSnapshot.empty) {
-        setEditingStoreAdmin({ ...userSnapshot.docs[0].data(), id: userSnapshot.docs[0].id });
+        const adminData = userSnapshot.docs[0].data();
+        setEditingStoreAdmin({
+          ...adminData,
+          id: userSnapshot.docs[0].id,
+          originalUsername: adminData.username || '',
+          password: '' // Luôn để trống: chỉ cập nhật mật khẩu khi Super Admin chủ động nhập mới
+        });
       } else {
         setEditingStoreAdmin(null);
       }
@@ -588,37 +596,63 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
   const handleSaveStore = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingStore) return;
+    const subStatus = editingStore.subscription?.status || 'trial';
+    const selectedPkgId = (editingStore.subscription?.packageId || '').trim();
+    if (subStatus === 'active' && !selectedPkgId) {
+      alert('Vui lòng chọn Gói dịch vụ cần kích hoạt cho cửa hàng!');
+      return;
+    }
+    const normalizedSubscription: any = {
+      ...(editingStore.subscription || {}),
+      status: subStatus,
+      packageId: selectedPkgId || 'trial'
+    };
+    if (subStatus === 'active' && !normalizedSubscription.validUntil) {
+      const matchedPkg = packages.find(p => p.id === normalizedSubscription.packageId);
+      const defaultMonths = matchedPkg?.pricing?.[0]?.durationMonths || matchedPkg?.durationMonths || 12;
+      const expiry = new Date();
+      expiry.setMonth(expiry.getMonth() + defaultMonths);
+      normalizedSubscription.validUntil = expiry.toISOString();
+    }
     try {
       await updateDoc(doc(db, 'stores', editingStore.id), {
         name: editingStore.name,
         code: editingStore.code,
         phone: editingStore.phone,
-        subscription: editingStore.subscription
+        subscription: normalizedSubscription
       });
       if (editingStoreAdmin) {
-        const token = getSuperAdminToken();
-        const saveResp = await safeApiRequest('/api/save-user', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-          },
-          body: {
-            user: {
-              id: editingStoreAdmin.id,
-              username: editingStoreAdmin.username,
-              name: editingStoreAdmin.name || editingStore.name,
-              role: 'admin',
-              storeId: editingStore.id,
-              ...(editingStoreAdmin.password && editingStoreAdmin.password.trim().length > 0
-                ? { password: editingStoreAdmin.password.trim() }
-                : {})
+        const newPass = typeof editingStoreAdmin.password === 'string' ? editingStoreAdmin.password.trim() : '';
+        const newUsername = typeof editingStoreAdmin.username === 'string' ? editingStoreAdmin.username.trim() : '';
+        const origUsername = typeof editingStoreAdmin.originalUsername === 'string' ? editingStoreAdmin.originalUsername.trim() : '';
+        const passwordEntered = newPass.length > 0;
+        const usernameChanged = Boolean(newUsername && newUsername !== origUsername);
+
+        // Nếu không nhập mật khẩu mới và không đổi tên đăng nhập -> tuyệt đối không gọi cập nhật tài khoản/mật khẩu
+        if (passwordEntered || usernameChanged) {
+          const token = getSuperAdminToken();
+          const saveResp = await safeApiRequest('/api/save-user', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+            },
+            body: {
+              user: {
+                id: editingStoreAdmin.id,
+                username: newUsername || origUsername,
+                name: editingStoreAdmin.name || editingStore.name,
+                phone: editingStoreAdmin.phone ?? editingStore.phone ?? '',
+                role: 'admin',
+                storeId: editingStore.id,
+                ...(passwordEntered ? { password: newPass } : {})
+              }
             }
+          });
+          if (!saveResp.ok) {
+            const errData = await saveResp.json().catch(() => ({}));
+            console.warn('Lỗi cập nhật tài khoản quản trị qua API:', errData);
           }
-        });
-        if (!saveResp.ok) {
-          const errData = await saveResp.json().catch(() => ({}));
-          console.warn('Lỗi cập nhật tài khoản quản trị qua API:', errData);
         }
       }
       setEditingStore(null);
@@ -786,10 +820,10 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
         const newId = Math.random().toString(36).substr(2, 9);
         await setDoc(doc(db, 'packages', newId), { ...packageToSave, id: newId });
       } else {
-        await setDoc(doc(db, 'packages', editingPackage.id), packageToSave as any, { merge: true });
+        await setDoc(doc(db, 'packages', editingPackage.id), packageToSave as any);
       }
       setEditingPackage(null);
-      fetchData();
+      await fetchData();
     } catch (error) {
       console.error(error);
       alert('Lỗi lưu gói');
@@ -816,7 +850,9 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
 
     try {
       await deleteDoc(doc(db, 'packages', pkg.id));
-      setPackages(prev => prev.filter(p => p.id !== pkg.id));
+      const nextPackages = packages.filter(p => p.id !== pkg.id);
+      setPackages(nextPackages);
+      onPackagesUpdated?.(nextPackages);
       if (editingPackage?.id === pkg.id) {
         setEditingPackage(null);
       }
@@ -1250,6 +1286,7 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
                         setPackages([trialPkg, ...packages]);
                       }
                       await setDoc(doc(db, 'packages', 'trial'), trialPkg ? { ...trialPkg, trialDays: newDays } : { trialDays: newDays }, { merge: true });
+                      await fetchData();
                       alert('Cập nhật số ngày dùng thử thành công!');
                     } catch (err) {
                       console.error(err);
@@ -2054,11 +2091,28 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
                   <h4 className="font-bold text-emerald-600 dark:text-emerald-500 mb-2">Tài khoản Quản trị</h4>
                   <div>
                     <label className="block text-sm text-gray-600 dark:text-gray-400 mb-1">Tên đăng nhập</label>
-                    <input type="text" className="w-full bg-black/50 border border-black/10 dark:border-white/10 rounded-xl px-4 py-2" value={editingStoreAdmin.username || ''} onChange={e => setEditingStoreAdmin({...editingStoreAdmin, username: e.target.value})} required />
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      className="w-full bg-black/5 dark:bg-black/50 border border-black/10 dark:border-white/10 rounded-xl px-4 py-2"
+                      value={editingStoreAdmin.username || ''}
+                      onChange={e => setEditingStoreAdmin({...editingStoreAdmin, username: e.target.value})}
+                      required
+                    />
                   </div>
                   <div>
-                    <label className="block text-sm text-gray-600 dark:text-gray-400 mb-1">Mật khẩu</label>
-                    <input type="text" className="w-full bg-black/50 border border-black/10 dark:border-white/10 rounded-xl px-4 py-2" value={editingStoreAdmin.password || ''} onChange={e => setEditingStoreAdmin({...editingStoreAdmin, password: e.target.value})} required />
+                    <label className="block text-sm text-gray-600 dark:text-gray-400 mb-1">Mật khẩu (Bỏ trống nếu không đổi)</label>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder="Không nhập nếu giữ nguyên mật khẩu cũ"
+                      className="w-full bg-black/5 dark:bg-black/50 border border-black/10 dark:border-white/10 rounded-xl px-4 py-2 placeholder:text-gray-400 text-sm"
+                      value={editingStoreAdmin.password || ''}
+                      onChange={e => setEditingStoreAdmin({...editingStoreAdmin, password: e.target.value})}
+                    />
+                    <p className="text-[11px] text-gray-500 mt-1">
+                      Chỉ nhập vào ô này khi bạn thực sự muốn đặt lại mật khẩu mới cho cửa hàng.
+                    </p>
                   </div>
                 </div>
               )}
@@ -2070,10 +2124,18 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
                   <select 
                     className="w-full bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-xl px-4 py-2 text-gray-900 dark:text-white"
                     value={editingStore.subscription?.status || 'trial'}
-                    onChange={e => setEditingStore({
-                      ...editingStore, 
-                      subscription: { ...editingStore.subscription, status: e.target.value as any }
-                    })}
+                    onChange={e => {
+                      const nextStatus = e.target.value as any;
+                      const currentPkgId = editingStore.subscription?.packageId || (nextStatus === 'trial' ? 'trial' : '');
+                      setEditingStore({
+                        ...editingStore, 
+                        subscription: {
+                          ...editingStore.subscription,
+                          status: nextStatus,
+                          packageId: nextStatus === 'trial' ? 'trial' : (currentPkgId === 'trial' ? '' : currentPkgId)
+                        }
+                      });
+                    }}
                   >
                     <option value="trial">Dùng thử (Trial)</option>
                     <option value="active">Đã kích hoạt (Active)</option>
@@ -2086,11 +2148,40 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
                   <label className="block text-sm text-gray-600 dark:text-gray-400 mb-1">Gói dịch vụ (Package ID)</label>
                   <select 
                     className="w-full bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-xl px-4 py-2 text-gray-900 dark:text-white"
-                    value={editingStore.subscription?.packageId || ''}
-                    onChange={e => setEditingStore({
-                      ...editingStore, 
-                      subscription: { ...editingStore.subscription, packageId: e.target.value }
-                    })}
+                    value={editingStore.subscription?.packageId || (editingStore.subscription?.status === 'trial' ? 'trial' : '')}
+                    onChange={e => {
+                      const nextPkgId = e.target.value;
+                      const currentSub = editingStore.subscription || { status: 'trial' as const };
+                      if (nextPkgId === 'trial') {
+                        setEditingStore({
+                          ...editingStore,
+                          subscription: {
+                            ...currentSub,
+                            status: 'trial',
+                            packageId: 'trial'
+                          }
+                        });
+                      } else if (nextPkgId) {
+                        const matchedPkg = packages.find(p => p.id === nextPkgId);
+                        const defaultMonths = matchedPkg?.pricing?.[0]?.durationMonths || matchedPkg?.durationMonths || 12;
+                        const defaultExpiry = new Date();
+                        defaultExpiry.setMonth(defaultExpiry.getMonth() + defaultMonths);
+                        setEditingStore({
+                          ...editingStore,
+                          subscription: {
+                            ...currentSub,
+                            status: currentSub.status === 'trial' ? 'active' : currentSub.status,
+                            packageId: nextPkgId,
+                            validUntil: currentSub.validUntil || defaultExpiry.toISOString()
+                          }
+                        });
+                      } else {
+                        setEditingStore({
+                          ...editingStore,
+                          subscription: { ...currentSub, packageId: '' }
+                        });
+                      }
+                    }}
                   >
                     <option value="">Chưa chọn</option>
                     {packages.map(pkg => (
@@ -2108,7 +2199,11 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
                       value={editingStore.subscription?.trialEndDate ? new Date(editingStore.subscription.trialEndDate).toISOString().slice(0, 16) : ''} 
                       onChange={e => setEditingStore({
                         ...editingStore, 
-                        subscription: { ...editingStore.subscription, trialEndDate: new Date(e.target.value).toISOString() }
+                        subscription: {
+                          ...editingStore.subscription,
+                          status: editingStore.subscription?.status || 'trial',
+                          trialEndDate: e.target.value ? new Date(e.target.value).toISOString() : undefined
+                        }
                       })} 
                     />
                   </div>
@@ -2121,7 +2216,11 @@ export const SuperAdminView = ({ onLogout }: { onLogout: () => void }) => {
                       value={editingStore.subscription?.validUntil ? new Date(editingStore.subscription.validUntil).toISOString().slice(0, 16) : ''} 
                       onChange={e => setEditingStore({
                         ...editingStore, 
-                        subscription: { ...editingStore.subscription, validUntil: new Date(e.target.value).toISOString() }
+                        subscription: {
+                          ...editingStore.subscription,
+                          status: editingStore.subscription?.status || 'active',
+                          validUntil: e.target.value ? new Date(e.target.value).toISOString() : undefined
+                        }
                       })} 
                     />
                   </div>

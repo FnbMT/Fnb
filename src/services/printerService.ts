@@ -49,8 +49,8 @@ export class PrinterService {
     }
 
     const template = data.type === 'kitchen' 
-      ? (systemSettings.kitchenTemplate || { showTime: true, showStaffName: true, showStoreAddress: false, showStorePhone: false, showLogo: false, showNote: true })
-      : (systemSettings.paymentTemplate || { showTime: true, showStaffName: true, showStoreAddress: true, showStorePhone: true, showLogo: true, showNote: true });
+      ? (systemSettings.kitchenTemplate || { showTime: true, showStaffName: true, showStoreAddress: false, showStorePhone: false, showLogo: false, showNote: true, fontSize: 'large' })
+      : (systemSettings.paymentTemplate || { showTime: true, showStaffName: true, showStoreAddress: true, showStorePhone: true, showLogo: true, showNote: true, fontSize: 'large' });
 
     // 1. Khởi tạo Builder
     const builder = new EscPosBuilder();
@@ -58,6 +58,10 @@ export class PrinterService {
 
     // 2. Tạo DOM element ẩn để render hóa đơn
     const paperWidth = printer.paperSize === '58mm' ? 384 : 576; // pixels
+    const sizeMode = template.fontSize || 'large';
+    const baseFontPx = printer.paperSize === '58mm'
+      ? (sizeMode === 'small' ? '19px' : sizeMode === 'medium' ? '22px' : '25px')
+      : (sizeMode === 'small' ? '22px' : sizeMode === 'medium' ? '26px' : '30px');
 
     const container = document.createElement('div');
     container.style.position = 'absolute';
@@ -68,7 +72,7 @@ export class PrinterService {
     container.style.color = 'black';
     // Sử dụng font không chân sạch sẽ cho dễ đọc
     container.style.fontFamily = 'Arial, sans-serif'; 
-    container.style.fontSize = printer.paperSize === '58mm' ? '22px' : '26px';
+    container.style.fontSize = baseFontPx;
     container.style.padding = '0';
     container.style.margin = '0';
     container.style.lineHeight = '1.4';

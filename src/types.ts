@@ -392,6 +392,13 @@ export interface PrintJobData {
   retryCount?: number;
 }
 
+export interface TaxBusinessInfo {
+  name: string;
+  taxCode: string;
+  address: string;
+  businessLocation: string;
+}
+
 export interface SystemSettings {
   storeName: string;
   address?: string;
@@ -418,53 +425,14 @@ export interface SystemSettings {
   storeLocation?: { lat: number; lng: number; address: string };
   attendanceQRSecret?: string;
   outOfStockAddOnIds?: string[]; // Danh sách ID topping/nguyên liệu hết hàng đồng bộ nhẹ tới máy phục vụ
+  taxBusinessInfo?: TaxBusinessInfo; // Thông tin Hộ kinh doanh cố định dùng khi in Sổ doanh thu thuế S1a-HKD
 }
 
 export type ViewType = 'tables' | 'menu_mgmt' | 'kitchen' | 'reports' | 'inventory' | 'customers' | 'shifts' | 'user_mgmt' | 'summary' | 'settings' | 'my_payroll' | 'tax_report';
 
-export const CATEGORIES = ['Tất cả', 'Món chính', 'Khai vị', 'Đồ uống', 'Tráng miệng', 'Combo'];
+export const CATEGORIES = ['Tất cả'];
 
-export const INITIAL_MENU: MenuItem[] = [
-  { 
-    id: '1', 
-    code: 'MA001', 
-    name: 'Phở Bò Tái Lăn', 
-    price: 65000, 
-    costPrice: 25000, 
-    category: 'Món chính', 
-    status: 'available', 
-    stock: 50, 
-    unit: 'Tô', 
-    type: 'dish', 
-    isInventory: false,
-    recipe: [{ ingredientId: 'raw_beef', name: 'Thịt bò', quantity: 0.1, unit: 'kg' }],
-    addOns: [
-      { id: 'a1', name: 'Thêm thịt', price: 20000 },
-      { id: 'a2', name: 'Thêm trứng', price: 5000 },
-      { id: 'a3', name: 'Quẩy (2 chiếc)', price: 5000 }
-    ]
-  },
-  { 
-    id: '2', 
-    code: 'MA002', 
-    name: 'Bún Chả Hà Nội', 
-    price: 55000, 
-    costPrice: 20000, 
-    category: 'Món chính', 
-    status: 'available', 
-    stock: 40, 
-    unit: 'Suất', 
-    type: 'dish',
-    isInventory: false,
-    addOns: [
-      { id: 'a4', name: 'Thêm chả', price: 15000 },
-      { id: 'a5', name: 'Thêm bún', price: 5000 }
-    ]
-  },
-  { id: '3', code: 'MA003', name: 'Nem Rán', price: 45000, costPrice: 15000, category: 'Khai vị', status: 'available', stock: 100, unit: 'Đĩa', type: 'dish', isInventory: false },
-  { id: '4', code: 'HH001', name: 'Coca Cola', price: 15000, costPrice: 8000, category: 'Đồ uống', status: 'available', stock: 200, unit: 'Lon', type: 'goods', isInventory: false },
-  { id: '5', code: 'HH002', name: 'Bia Heineken', price: 25000, costPrice: 18000, category: 'Đồ uống', status: 'available', stock: 150, unit: 'Lon', type: 'goods', isInventory: false },
-];
+export const INITIAL_MENU: MenuItem[] = [];
 
 export const INITIAL_TABLES: Table[] = Array.from({ length: 12 }, (_, i) => ({
   id: (i + 1).toString(),

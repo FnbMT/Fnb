@@ -13,6 +13,7 @@ import type { CashTransaction, DailyStats, Invoice } from '../types';
 import { businessDateOf, reconcileDay } from '../utils/dataIntegrity';
 import { fetchDateRangeRows } from '../utils/completeDataSource';
 import { contiguousDateRanges, reconciledSource } from '../utils/reportSources';
+import { syncReconciledDaysToYearlyTaxSummary } from '../utils/taxStatsHelper';
 
 function fingerprintDoc(value: unknown): string {
   if (!value || typeof value !== 'object') return 'null';
@@ -46,6 +47,7 @@ export async function reconcileStoreDaysBatch(
   const ranges = contiguousDateRanges(pastDays);
   let saved = 0;
   const skipped: string[] = [];
+  const syncedDayStats: { date: string; totalRevenue: number; invoiceCount: number }[] = [];
 
   for (const range of ranges) {
     onStatus?.(`Đang tải & đối soát chứng từ từ ${range.start} đến ${range.end}...`);
@@ -165,10 +167,19 @@ export async function reconcileStoreDaysBatch(
           );
         });
         saved++;
+        syncedDayStats.push({
+          date: day,
+          totalRevenue: Number(stat.totalRevenue || 0),
+          invoiceCount: Number(stat.invoiceCount || 0),
+        });
       } catch (dayErr: any) {
         skipped.push(`${day} · ${dayErr?.message || 'Chưa xác nhận được chứng từ.'}`);
       }
     }
+  }
+
+  if (syncedDayStats.length > 0) {
+    await syncReconciledDaysToYearlyTaxSummary(storeId, syncedDayStats);
   }
 
   return { saved, skipped };

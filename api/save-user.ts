@@ -225,13 +225,13 @@ export default async function handler(req: any, res: any) {
       name: cleanName,
       role: role,
       storeId: targetStoreId,
-      phone: user.phone ? String(user.phone).trim() : '',
-      cccd: user.cccd ? String(user.cccd).trim() : '',
-      address: user.address ? String(user.address).trim() : '',
-      salaryType: user.salaryType || 'daily',
-      salaryAmount: Number(user.salaryAmount) || 0,
-      shifts: Array.isArray(user.shifts) ? user.shifts : [{ start: '08:00', end: '17:00' }],
-      requiresAttendance: Boolean(user.requiresAttendance),
+      phone: user.phone !== undefined ? String(user.phone).trim() : (existingData.phone || ''),
+      cccd: user.cccd !== undefined ? String(user.cccd).trim() : (existingData.cccd || ''),
+      address: user.address !== undefined ? String(user.address).trim() : (existingData.address || ''),
+      salaryType: user.salaryType !== undefined ? user.salaryType : (existingData.salaryType || 'daily'),
+      salaryAmount: user.salaryAmount !== undefined ? (Number(user.salaryAmount) || 0) : (Number(existingData.salaryAmount) || 0),
+      shifts: Array.isArray(user.shifts) ? user.shifts : (Array.isArray(existingData.shifts) ? existingData.shifts : [{ start: '08:00', end: '17:00' }]),
+      requiresAttendance: user.requiresAttendance !== undefined ? Boolean(user.requiresAttendance) : Boolean(existingData.requiresAttendance),
       updatedAt: new Date().toISOString()
     };
 

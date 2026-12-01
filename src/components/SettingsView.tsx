@@ -99,6 +99,9 @@ export const SettingsView = ({
   };
 
   const [localSettings, setLocalSettings] = useState<SystemSettings>(settings);
+  useEffect(() => {
+    setLocalSettings(settings);
+  }, [settings]);
   const [showSaved, setShowSaved] = useState(false);
   const [newPersonalPassword, setNewPersonalPassword] = useState('');
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -216,7 +219,15 @@ export const SettingsView = ({
     }
   };
 
-  const currentTemplate = activeTemplateTab === 'kitchen' ? localSettings.kitchenTemplate : localSettings.paymentTemplate;
+  const fallbackTemplate = activeTemplateTab === 'kitchen'
+    ? { showTime: true, showStaffName: true, showStoreAddress: false, showStorePhone: false, showLogo: false, showNote: true, showCustomerInfo: false, fontSize: 'large' as const }
+    : { showTime: true, showStaffName: true, showStoreAddress: true, showStorePhone: true, showLogo: true, showNote: true, showCustomerInfo: true, fontSize: 'large' as const };
+  const rawTemplate = activeTemplateTab === 'kitchen' ? localSettings.kitchenTemplate : localSettings.paymentTemplate;
+  const currentTemplate = {
+    ...fallbackTemplate,
+    ...(rawTemplate || {}),
+    fontSize: rawTemplate?.fontSize || 'large'
+  };
 
   const updateTemplateSetting = (key: keyof typeof currentTemplate, value: any) => {
     const templateKey = activeTemplateTab === 'kitchen' ? 'kitchenTemplate' : 'paymentTemplate';
@@ -863,15 +874,15 @@ export const SettingsView = ({
                 </div>
                 <button 
                   type="button"
-                  onClick={() => setLocalSettings({...localSettings, kitchenEnabled: localSettings.kitchenEnabled === false ? true : false})}
+                  onClick={() => setLocalSettings({...localSettings, kitchenEnabled: !Boolean(localSettings.kitchenEnabled)})}
                   className={cn(
                     "w-12 h-6 rounded-full transition-all relative cursor-pointer",
-                    localSettings.kitchenEnabled !== false ? "bg-emerald-500" : "bg-gray-400 dark:bg-gray-700"
+                    Boolean(localSettings.kitchenEnabled) ? "bg-emerald-500" : "bg-gray-400 dark:bg-gray-700"
                   )}
                 >
                   <div className={cn(
                     "absolute top-1 w-4 h-4 bg-white rounded-full transition-all",
-                    localSettings.kitchenEnabled !== false ? "left-7" : "left-1"
+                    Boolean(localSettings.kitchenEnabled) ? "left-7" : "left-1"
                   )} />
                 </button>
               </div>

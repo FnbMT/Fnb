@@ -39,7 +39,8 @@ export const MenuMgmtView = ({
   onAddInventoryCategory,
   onDeleteInventoryCategory,
   onRenameInventoryCategory,
-  onUpdateInventoryCategories
+  onUpdateInventoryCategories,
+  onSyncImportCategories
 }: { 
   menu: MenuItem[], 
   onAddItem: (item: MenuItem) => Promise<void> | void,
@@ -50,11 +51,12 @@ export const MenuMgmtView = ({
   onAddCategory: (cat: string) => void,
   onDeleteCategory: (cat: string) => void,
   onRenameCategory?: (oldName: string, newName: string) => void,
-  onUpdateCategories?: (cats: string[]) => void,
+  onUpdateCategories?: (cats: string[]) => Promise<void> | void,
   onAddInventoryCategory: (cat: string) => void,
   onDeleteInventoryCategory: (cat: string) => void,
   onRenameInventoryCategory?: (oldName: string, newName: string) => void,
-  onUpdateInventoryCategories?: (cats: string[]) => void
+  onUpdateInventoryCategories?: (cats: string[]) => Promise<void> | void,
+  onSyncImportCategories?: (menuCats?: string[], invCats?: string[]) => Promise<void> | void
 }) => {
   const [activeCategory, setActiveCategory] = useState('Tất cả');
   const [search, setSearch] = useState('');
@@ -285,10 +287,37 @@ export const MenuMgmtView = ({
 
       setIsImporting(true);
 
-      const newMenuCategories = new Set(categories);
+      const newMenuCategories = new Set(categories.includes('Tất cả') ? categories : ['Tất cả', ...categories]);
+      const seenMenuCatsLower = new Set(Array.from(newMenuCategories).map(c => c.toLowerCase().trim()));
       const newInventoryCategories = new Set(inventoryCategories);
+      const seenInvCatsLower = new Set(Array.from(newInventoryCategories).map(c => c.toLowerCase().trim()));
       let menuCategoriesUpdated = false;
       let inventoryCategoriesUpdated = false;
+
+      const ensureMenuCatRecorded = (cat: string): string => {
+        const rawTrimmed = String(cat || '').trim();
+        const clean = (!rawTrimmed || rawTrimmed.toLowerCase() === 'tất cả') ? 'Món mới' : rawTrimmed;
+        const lower = clean.toLowerCase();
+        const existingMatch = Array.from(newMenuCategories).find(
+          c => c.toLowerCase().trim() !== 'tất cả' && c.toLowerCase().trim() === lower
+        );
+        if (existingMatch) return existingMatch;
+        seenMenuCatsLower.add(lower);
+        newMenuCategories.add(clean);
+        menuCategoriesUpdated = true;
+        return clean;
+      };
+
+      const ensureInvCatRecorded = (cat: string): string => {
+        const clean = String(cat || '').trim() || 'Nguyên liệu';
+        const lower = clean.toLowerCase();
+        const existingMatch = Array.from(newInventoryCategories).find(c => c.toLowerCase().trim() === lower);
+        if (existingMatch) return existingMatch;
+        seenInvCatsLower.add(lower);
+        newInventoryCategories.add(clean);
+        inventoryCategoriesUpdated = true;
+        return clean;
+      };
 
       // =========================================================================
       // GIAI ĐOẠN 1: IMPORT NGUYÊN LIỆU KHO HÀNG TRƯỚC
@@ -360,7 +389,6 @@ export const MenuMgmtView = ({
               recipe: [],
               addOns: []
             };
-            await onUpdateItem(itemToSave);
           } else {
             itemToSave = {
               id: Math.random().toString(36).substr(2, 9),
@@ -377,6 +405,11 @@ export const MenuMgmtView = ({
               recipe: [],
               addOns: []
             };
+          }
+          itemToSave.category = ensureInvCatRecorded(itemToSave.category);
+          if (existing) {
+            await onUpdateItem(itemToSave);
+          } else {
             await onAddItem(itemToSave);
           }
 
@@ -385,29 +418,24 @@ export const MenuMgmtView = ({
           if (itemToSave.code) inventoryByCode.set(itemToSave.code.toLowerCase().trim(), itemToSave);
           if (itemToSave.name) inventoryByName.set(itemToSave.name.toLowerCase().trim(), itemToSave);
           inventoryById.set(itemToSave.id, itemToSave);
-
-          if (!newInventoryCategories.has(itemToSave.category)) {
-            newInventoryCategories.add(itemToSave.category);
-            inventoryCategoriesUpdated = true;
-            onAddInventoryCategory(itemToSave.category);
-          }
         }
 
         // =========================================================================
         // GIAI ĐOẠN 2: IMPORT MÓN BÁN & LIÊN KẾT CÔNG THỨC (RECIPE) + MÓN THÊM
         // (Lúc này toàn bộ nguyên liệu đã có mã NL... và ID trong hệ thống)
         // =========================================================================
-        const dishesByCode = new Map<string, MenuItem>();
-        const dishesByName = new Map<string, MenuItem>();
+        // Chỉ khớp cập nhật với món ĐÃ CÓ SẴN trong cửa hàng trước khi bấm Import (tối đa 1 lần/món),
+        // tránh việc 2 dòng khác món nhưng trùng mã hoặc trùng tên khác nhóm trong cùng 1 file Excel ghi đè mất nhau!
+        const preExistingDishes = menu.filter(
+          item => !item.isInventory && item.type !== 'goods' && item.category !== 'Nguyên liệu'
+        );
+        const claimedExistingDishIds = new Set<string>();
+        const usedDishCodes = new Set<string>(
+          preExistingDishes.map(d => (d.code || '').toLowerCase().trim()).filter(Boolean)
+        );
+        const usedBatchCodes = new Set<string>();
 
-        menu.forEach(item => {
-          if (!item.isInventory && item.type !== 'goods' && item.category !== 'Nguyên liệu') {
-            if (item.code) dishesByCode.set(item.code.toLowerCase().trim(), item);
-            if (item.name) dishesByName.set(item.name.toLowerCase().trim(), item);
-          }
-        });
-
-        let dishSeq = menu.filter(i => !i.isInventory && i.type !== 'goods' && i.category !== 'Nguyên liệu').length;
+        let dishSeq = preExistingDishes.length;
         let savedDishCount = 0;
 
         // Hàm hỗ trợ tìm hoặc tự sinh nguyên liệu kho nếu công thức có tên nguyên liệu mới
@@ -451,17 +479,13 @@ export const MenuMgmtView = ({
             addOns: [],
             isInventory: true
           };
+          const canonicalInvCat = ensureInvCatRecorded('Nguyên liệu');
+          newIng.category = canonicalInvCat;
           await onAddItem(newIng);
           inventoryByCode.set(newIng.code.toLowerCase().trim(), newIng);
           inventoryByName.set(newIng.name.toLowerCase().trim(), newIng);
           inventoryById.set(newIng.id, newIng);
           savedInventoryCount++;
-
-          if (!newInventoryCategories.has('Nguyên liệu')) {
-            newInventoryCategories.add('Nguyên liệu');
-            inventoryCategoriesUpdated = true;
-            onAddInventoryCategory('Nguyên liệu');
-          }
           return newIng;
         };
 
@@ -482,20 +506,51 @@ export const MenuMgmtView = ({
           const rawStock = parseExcelNumber(row['Tồn kho']);
           const rawStatus = String(row['Trạng thái'] || '').toLowerCase();
 
-          let existing = rawCode ? dishesByCode.get(rawCode.toLowerCase()) : undefined;
-          if (!existing && rawName) {
-            existing = dishesByName.get(rawName.toLowerCase());
+          const codeLower = rawCode.toLowerCase();
+          const nameLower = rawName.toLowerCase();
+          const catLower = rawCategory.toLowerCase();
+
+          // 1. Ưu tiên khớp món cũ theo Mã món (chưa bị dòng khác trong cùng file Excel chiếm dụng)
+          let existing: MenuItem | undefined = undefined;
+          if (codeLower && !usedBatchCodes.has(codeLower)) {
+            existing = preExistingDishes.find(
+              d => !claimedExistingDishIds.has(d.id) && (d.code || '').toLowerCase().trim() === codeLower
+            );
           }
+          // 2. Dự phòng khớp theo Tên món + CÙNG Nhóm món (tránh ghi đè món trùng tên nhưng thuộc nhóm khác, VD: Lươn xào sả ớt ở LƯƠN MÓN vs SÚP)
+          if (!existing && nameLower) {
+            existing = preExistingDishes.find(
+              d =>
+                !claimedExistingDishIds.has(d.id) &&
+                (d.name || '').toLowerCase().trim() === nameLower &&
+                (d.category || '').toLowerCase().trim() === catLower
+            );
+          }
+
+          if (existing) {
+            claimedExistingDishIds.add(existing.id);
+          }
+
+          const allocateUniqueDishCode = (): string => {
+            let candidate = '';
+            do {
+              dishSeq++;
+              candidate = `MA${dishSeq.toString().padStart(3, '0')}`;
+            } while (usedDishCodes.has(candidate.toLowerCase()) || usedBatchCodes.has(candidate.toLowerCase()));
+            return candidate;
+          };
 
           let code = rawCode;
           if (!code) {
-            if (existing && existing.code) {
-              code = existing.code;
-            } else {
-              dishSeq++;
-              code = `MA${dishSeq.toString().padStart(3, '0')}`;
-            }
+            code = existing?.code && !usedBatchCodes.has(existing.code.toLowerCase().trim())
+              ? existing.code
+              : allocateUniqueDishCode();
+          } else if (usedBatchCodes.has(code.toLowerCase())) {
+            // File Excel có 2 dòng món khác nhau nhưng bị gõ trùng Mã món (VD: 2 dòng cùng MA037 hoặc MA042): cấp mã mới để không mất món!
+            code = allocateUniqueDishCode();
           }
+          usedBatchCodes.add(code.toLowerCase().trim());
+          usedDishCodes.add(code.toLowerCase().trim());
 
           let itemToSave: MenuItem;
           let isNew = false;
@@ -608,6 +663,8 @@ export const MenuMgmtView = ({
             }
           }
 
+          itemToSave.category = ensureMenuCatRecorded(itemToSave.category);
+
           // Lưu món bán
           if (isNew) {
             await onAddItem(itemToSave);
@@ -616,22 +673,23 @@ export const MenuMgmtView = ({
           }
 
           savedDishCount++;
-          if (itemToSave.code) dishesByCode.set(itemToSave.code.toLowerCase().trim(), itemToSave);
-          if (itemToSave.name) dishesByName.set(itemToSave.name.toLowerCase().trim(), itemToSave);
+        }
 
-          if (!newMenuCategories.has(itemToSave.category)) {
-            newMenuCategories.add(itemToSave.category);
-            menuCategoriesUpdated = true;
-            onAddCategory(itemToSave.category);
+        // Cập nhật đồng bộ cả danh mục Thực đơn và danh mục Kho trong 1 lần ghi nguyên tử duy nhất (tránh đua lệnh bất đồng bộ ghi đè mất nhóm món)
+        if (menuCategoriesUpdated || inventoryCategoriesUpdated) {
+          if (onSyncImportCategories) {
+            await onSyncImportCategories(
+              menuCategoriesUpdated ? Array.from(newMenuCategories) : undefined,
+              inventoryCategoriesUpdated ? Array.from(newInventoryCategories) : undefined
+            );
+          } else {
+            if (menuCategoriesUpdated && onUpdateCategories) {
+              await onUpdateCategories(Array.from(newMenuCategories));
+            }
+            if (inventoryCategoriesUpdated && onUpdateInventoryCategories) {
+              await onUpdateInventoryCategories(Array.from(newInventoryCategories));
+            }
           }
-        }
-
-        // Cập nhật danh mục
-        if (menuCategoriesUpdated && onUpdateCategories) {
-          onUpdateCategories(Array.from(newMenuCategories));
-        }
-        if (inventoryCategoriesUpdated && onUpdateInventoryCategories) {
-          onUpdateInventoryCategories(Array.from(newInventoryCategories));
         }
 
         if (fileInputRef.current) fileInputRef.current.value = '';
@@ -652,7 +710,7 @@ export const MenuMgmtView = ({
     name: '',
     price: 0,
     costPrice: 0,
-    category: categories[1] || 'Món chính',
+    category: categories[1] || '',
     unit: 'Đĩa',
     type: 'dish',
     status: 'available',
@@ -702,6 +760,11 @@ export const MenuMgmtView = ({
 
   const handleSave = () => {
     if (!newItem.name || !newItem.price) return;
+    if (!newItem.category || !newItem.category.trim() || newItem.category === 'Tất cả') {
+      alert('Vui lòng chọn hoặc bấm nút (+) để tạo Nhóm thực đơn trước khi lưu món!');
+      setShowAddCat(true);
+      return;
+    }
 
     // Validate add-ons: strictly from inventory
     if (newItem.addOns && newItem.addOns.length > 0) {
@@ -735,7 +798,7 @@ export const MenuMgmtView = ({
     }
     setShowAdd(false);
     setEditingItem(null);
-    setNewItem({ name: '', price: 0, costPrice: 0, category: categories[1] || 'Món chính', unit: 'Đĩa', type: 'dish', isInventory: false, status: 'available', stock: 0, recipe: [], addOns: [], image: '' });
+    setNewItem({ name: '', price: 0, costPrice: 0, category: categories[1] || '', unit: 'Đĩa', type: 'dish', isInventory: false, status: 'available', stock: 0, recipe: [], addOns: [], image: '' });
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -843,7 +906,7 @@ export const MenuMgmtView = ({
                 name: '', 
                 price: 0, 
                 costPrice: 0, 
-                category: categories[1] || 'Món chính', 
+                category: categories[1] || '', 
                 unit: 'Đĩa', 
                 type: 'dish', 
                 isInventory: false, 
@@ -1230,12 +1293,21 @@ export const MenuMgmtView = ({
                       <div className="flex gap-2">
                         <select 
                           className="flex-1 bg-white dark:bg-[#1a1b1e] border border-black/10 dark:border-white/10 rounded-xl py-3 px-4 text-gray-900 dark:text-white focus:outline-none focus:border-emerald-500/50"
-                          value={newItem.category}
+                          value={newItem.category || ''}
                           onChange={(e) => setNewItem({...newItem, category: e.target.value})}
                         >
-                          {categories.filter(c => c !== 'Tất cả').map(c => (
-                            <option key={c} value={c} className="bg-white dark:bg-[#1a1b1e] text-gray-900 dark:text-white">{c}</option>
-                          ))}
+                          {categories.filter(c => c !== 'Tất cả').length === 0 ? (
+                            <option value="" className="bg-white dark:bg-[#1a1b1e] text-gray-500">-- Bấm nút (+) bên cạnh để tạo nhóm món --</option>
+                          ) : (
+                            <>
+                              {!newItem.category && (
+                                <option value="" className="bg-white dark:bg-[#1a1b1e] text-gray-500">-- Chọn nhóm thực đơn --</option>
+                              )}
+                              {categories.filter(c => c !== 'Tất cả').map(c => (
+                                <option key={c} value={c} className="bg-white dark:bg-[#1a1b1e] text-gray-900 dark:text-white">{c}</option>
+                              ))}
+                            </>
+                          )}
                         </select>
                         <button 
                           onClick={() => setShowAddCat(true)}
