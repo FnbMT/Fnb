@@ -17,6 +17,8 @@ export const ShiftView = ({
   attendanceStatus = 'none',
   onScanQR,
   isAttendanceAllowed = true,
+  promptOpenShiftAfterCheckIn = false,
+  onConsumeOpenShiftPrompt,
   onAddCashTransaction,
   settings,
   users = [],
@@ -34,6 +36,8 @@ export const ShiftView = ({
   attendanceStatus?: 'none' | 'checked_in' | 'checked_out',
   onScanQR?: () => void,
   isAttendanceAllowed?: boolean,
+  promptOpenShiftAfterCheckIn?: boolean,
+  onConsumeOpenShiftPrompt?: () => void,
   onAddCashTransaction?: (transaction: Omit<CashTransaction, 'id' | 'storeId'>) => Promise<void>,
   settings?: SystemSettings,
   users?: User[],
@@ -69,6 +73,15 @@ export const ShiftView = ({
       setShowOpenModal(true);
     }
   };
+
+  React.useEffect(() => {
+    if (promptOpenShiftAfterCheckIn) {
+      onConsumeOpenShiftPrompt?.();
+      if (!activeShift) {
+        proceedToOpenShift();
+      }
+    }
+  }, [promptOpenShiftAfterCheckIn, activeShift]);
 
   const handleOpenShiftClick = () => {
     if (isAdminOrManager || !currentUser?.requiresAttendance || !isAttendanceAllowed || attendanceStatus === 'checked_in') {
@@ -236,7 +249,25 @@ export const ShiftView = ({
              </div>
              
              <button
-                 onClick={() => onScanQR && onScanQR()}
+                 onClick={() => {
+                   if (attendanceStatus === 'checked_in' && activeShift) {
+                     if (isOrderOnly) {
+                       const activeTables = tables.filter(t =>
+                         t.status !== 'empty' &&
+                         t.orders?.some(o => o.status !== 'paid' && o.staffId === currentUser?.id)
+                       );
+                       if (activeTables.length > 0) {
+                         const tableNames = activeTables.map(t => t.name).join(', ');
+                         alert(`Không thể chấm công ra về!\nBạn đang có đơn chưa thanh toán tại các bàn: ${tableNames}\nVui lòng đóng ca làm việc trước khi quét mã QR ra về.`);
+                         return;
+                       }
+                     }
+                     alert('Bạn đang có ca làm việc đang mở. Vui lòng bấm "Kết thúc ca" để chốt ca trước khi quét mã QR chấm công ra về!');
+                     if (!isOrderOnly) setShowCloseModal(true);
+                     return;
+                   }
+                   onScanQR && onScanQR();
+                 }}
                  className={cn("px-6 py-3 md:w-auto w-full rounded-xl font-bold flex items-center justify-center gap-2 transition-all cursor-pointer",
                      attendanceStatus === 'checked_in' 
                      ? "bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/20"
@@ -533,16 +564,44 @@ export const ShiftView = ({
       {showOpenModal && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
           <div className="bg-white dark:bg-[#1a1b1e] w-full max-w-md rounded-3xl p-8 border border-black/10 dark:border-white/10 shadow-2xl space-y-6">
-            <h3 className="text-2xl font-bold text-gray-900 dark:text-white">Mở ca làm việc</h3>
-            <div className="space-y-2">
-              <label className="text-sm text-gray-600 dark:text-gray-400">Tiền mặt đầu ca</label>
+            <div>
+              <h3 className="text-2xl font-bold text-gray-900 dark:text-white">Mở ca làm việc</h3>
+              <p className="text-xs text-gray-500 mt-1">Nhập số tiền mặt ban đầu trong két trước khi bắt đầu ca (nhập 0 nếu két trống).</p>
+            </div>
+            <div className="space-y-3">
+              <label className="text-sm font-medium text-gray-600 dark:text-gray-400">Tiền mặt đầu ca <span className="text-rose-500">*</span></label>
               <input 
-                type="text" 
+                type="text"
+                inputMode="numeric"
+                autoFocus
                 className="w-full bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-xl py-3 px-4 text-gray-900 dark:text-white text-xl font-mono focus:outline-none focus:border-emerald-500"
-                placeholder="Nhập số tiền..."
+                placeholder="Nhập số tiền (VD: 500.000)..."
                 value={cashAmountStr}
                 onChange={handleCashChange}
               />
+              <div className="flex gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => { setCashAmount(0); setCashAmountStr('0'); }}
+                  className="px-3 py-1.5 rounded-lg bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-xs font-mono font-bold text-gray-700 dark:text-gray-300 cursor-pointer"
+                >
+                  0đ
+                </button>
+                {[100000, 500000, 1000000].map(amt => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => {
+                      const next = cashAmount + amt;
+                      setCashAmount(next);
+                      setCashAmountStr(next.toLocaleString('vi-VN'));
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-xs font-mono font-bold text-gray-700 dark:text-gray-300 cursor-pointer"
+                  >
+                    +{amt.toLocaleString('vi-VN')}đ
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="flex gap-4 pt-4">
               <button 
@@ -553,6 +612,10 @@ export const ShiftView = ({
               </button>
               <button 
                 onClick={() => {
+                  if (cashAmountStr.trim() === '') {
+                    alert('Vui lòng nhập số tiền mặt đầu ca (nhập 0 nếu không có tiền đầu ca).');
+                    return;
+                  }
                   onOpenShift(cashAmount);
                   setShowOpenModal(false);
                 }}
@@ -609,7 +672,9 @@ export const ShiftView = ({
               <div className="space-y-2">
                 <label className="text-sm text-gray-600 dark:text-gray-400">Tiền mặt thực tế kiểm kê</label>
                 <input 
-                  type="text" 
+                  type="text"
+                  inputMode="numeric"
+                  autoFocus
                   className="w-full bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-xl py-3 px-4 text-gray-900 dark:text-white text-xl font-mono focus:outline-none focus:border-emerald-500"
                   placeholder="Nhập số tiền..."
                   value={cashAmountStr}
@@ -626,6 +691,10 @@ export const ShiftView = ({
               </button>
               <button 
                 onClick={async () => {
+                  if (cashAmountStr.trim() === '') {
+                    alert('Vui lòng nhập số tiền mặt thực tế kiểm kê (nhập 0 nếu két trống).');
+                    return;
+                  }
                   if (currentUser?.role === 'order' || currentUser?.role === 'cashier' || currentUser?.role === 'order_cashier') {
                     const activeTables = tables.filter(t => 
                       t.status !== 'empty' && 
@@ -1127,7 +1196,7 @@ export const ShiftView = ({
               <QrCode className="w-6 h-6 text-emerald-500" /> Yêu cầu chấm công
             </h3>
             <p className="text-gray-600 dark:text-gray-400 mb-6">
-              Bạn chưa chấm công hôm nay. Vui lòng chấm công trước khi mở ca thu ngân.
+              Bạn chưa chấm công hôm nay. Vui lòng quét mã QR chấm công trước khi nhập tiền đầu ca và mở ca làm việc.
             </p>
             
             <div className="flex gap-4">

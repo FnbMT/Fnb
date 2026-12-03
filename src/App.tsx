@@ -2147,6 +2147,7 @@ const MenuOrdering = ({
 
 export default function App() {
   const [showScanner, setShowScanner] = useState(false);
+  const [promptOpenShiftAfterCheckIn, setPromptOpenShiftAfterCheckIn] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isRestoringSession, setIsRestoringSession] = useState(true);
   const [isRegistering, setIsRegistering] = useState(() => {
@@ -3716,6 +3717,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    setPromptOpenShiftAfterCheckIn(false);
     clearSharedReadSession();
     try {
       await signOut(auth);
@@ -5273,18 +5275,8 @@ export default function App() {
 
   const handleCheckIn = async (record: Partial<AttendanceRecord>) => {
     if (!currentUser) throw new Error('Vui lòng đăng nhập lại.');
-    const res = await recordAttendanceAtomic(currentUser, record);
-    // Tự động đồng bộ ca làm việc (Shift) theo chấm công để Admin luôn thấy ca đang mở
-    if (res.type === 'check_in') {
-      if (!activeShift) {
-        await openShiftAtomic(currentUser, 0).catch(console.warn);
-      }
-    } else if (res.type === 'check_out') {
-      if (activeShift) {
-        await handleCloseShift(activeShift.startCash || 0).catch(console.warn);
-      }
-    }
-    return res;
+    // Chỉ ghi nhận chấm công (vào/ra ca); KHÔNG tự động mở ca với 0đ để luôn yêu cầu nhân viên nhập số tiền đầu ca (và kiểm kê tiền khi đóng ca).
+    return await recordAttendanceAtomic(currentUser, record);
   };
 
   const isCheckinPage = new URLSearchParams(window.location.search).get('checkin') === 'true';
@@ -5595,6 +5587,8 @@ export default function App() {
                   attendanceStatus={attendanceStatus}
                   onScanQR={() => setShowScanner(true)}
                   isAttendanceAllowed={checkStoreTabPermission('attendance', currentUser, packages)}
+                  promptOpenShiftAfterCheckIn={promptOpenShiftAfterCheckIn}
+                  onConsumeOpenShiftPrompt={() => setPromptOpenShiftAfterCheckIn(false)}
                   onAddCashTransaction={handleAddCashTransaction}
                   settings={systemSettings}
                   users={users}
@@ -6010,7 +6004,19 @@ export default function App() {
           settings={systemSettings}
           attendanceRecords={attendanceRecords}
           onCheckIn={handleCheckIn}
-          onClose={() => setShowScanner(false)}
+          onClose={(scanType) => {
+            setShowScanner(false);
+            if (
+              scanType === 'check_in' &&
+              !activeShift &&
+              currentUser.role !== 'kitchen'
+            ) {
+              if (view !== 'shifts') {
+                setView('shifts');
+              }
+              setPromptOpenShiftAfterCheckIn(true);
+            }
+          }}
         />
       )}
 

@@ -15,7 +15,7 @@ export const AttendanceScanner = ({
 }: {
   currentUser: User;
   settings: SystemSettings | null;
-  onClose: () => void;
+  onClose: (scanType?: 'check_in' | 'check_out') => void;
   onCheckIn: (record: Partial<AttendanceRecord>) => Promise<any>;
   attendanceRecords: AttendanceRecord[];
 }) => {
@@ -153,7 +153,7 @@ export const AttendanceScanner = ({
       }
       
       setTimeout(() => {
-        onClose();
+        onClose(res?.type === 'check_out' ? 'check_out' : 'check_in');
       }, 1200);
     } catch (err) {
       setScanStatus('error');
@@ -166,7 +166,7 @@ export const AttendanceScanner = ({
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
       <div className="bg-white dark:bg-[#1a1b1e] w-full max-w-md rounded-3xl p-6 border border-black/10 dark:border-white/10 shadow-2xl flex flex-col relative overflow-hidden">
         <button 
-          onClick={onClose}
+          onClick={() => onClose()}
           className="absolute top-4 right-4 z-10 w-8 h-8 bg-black/50 text-white rounded-full flex items-center justify-center hover:bg-black/80"
         >
           ✕
