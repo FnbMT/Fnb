@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { FileText, Printer, Save, Loader2, RefreshCw, CheckCircle2, Calendar } from 'lucide-react';
 import { Invoice, User, SystemSettings, TaxBusinessInfo } from '../types';
 import { cn } from '../lib/utils';
@@ -50,6 +50,11 @@ export const TaxReportView = ({
   const [isRebuildingRange, setIsRebuildingRange] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string>('');
   const [loadError, setLoadError] = useState<string>('');
+  const checkedYearsInMountRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    checkedYearsInMountRef.current.clear();
+  }, [storeId]);
 
   // Thông tin cố định của Hộ kinh doanh (đồng bộ từ settings cửa hàng — 0 Read phát sinh thêm)
   const defaultHkdFromSettings = useMemo<TaxBusinessInfo>(() => {
@@ -85,45 +90,51 @@ export const TaxReportView = ({
     }
   }, [defaultHkdFromSettings, isHkdDirty]);
 
-  // Nạp dữ liệu năm đang chọn (Ưu tiên RAM cache -> 1 document `year_${storeId}_${year}` -> gom 1 lần từ `daily_stats`)
+  // Nạp dữ liệu năm đang chọn:
+  // - Hiển thị tức thì từ RAM cache (0ms), đồng thời tự đối chiếu nhẹ từ server (~3 Reads: 1 doc năm + hôm qua & hôm nay daily_stats)
+  //   để luôn nhận đủ mọi hóa đơn bán trên App iOS/Android bản cũ hoặc thiết bị khác mà KHÔNG cần bấm đối chiếu thủ công.
   const ensureYearsLoaded = useCallback(
     async (years: number[], opts?: { forceRefreshFromServer?: boolean; rebuildFromDailyStats?: boolean }) => {
       if (!storeId || years.length === 0) return;
       const uniqueYears = [...new Set(years.filter(y => Number.isFinite(y) && y >= 2000 && y <= 2100))];
       if (uniqueYears.length === 0) return;
 
-      const missingInState = uniqueYears.filter(
-        y => opts?.forceRefreshFromServer || opts?.rebuildFromDailyStats || !getCachedYearlyTaxSummary(storeId, y)
-      );
-
-      if (missingInState.length === 0) {
-        setSummariesByYear(prev => {
-          const next = { ...prev };
-          let changed = false;
-          for (const y of uniqueYears) {
-            const cached = getCachedYearlyTaxSummary(storeId, y);
-            if (cached && next[y]?.updatedAt !== cached.updatedAt) {
-              next[y] = cached;
-              changed = true;
-            } else if (cached && !next[y]) {
-              next[y] = cached;
-              changed = true;
-            }
+      // Hiện ngay dữ liệu RAM nếu đã có để không chớp màn hình chờ
+      setSummariesByYear(prev => {
+        const next = { ...prev };
+        let changed = false;
+        for (const y of uniqueYears) {
+          const cached = getCachedYearlyTaxSummary(storeId, y);
+          if (cached && (!next[y] || next[y].updatedAt !== cached.updatedAt)) {
+            next[y] = cached;
+            changed = true;
           }
-          return changed ? next : prev;
-        });
+        }
+        return changed ? next : prev;
+      });
+
+      const yearsToFetch = uniqueYears.filter(y => {
+        if (opts?.rebuildFromDailyStats) return true;
+        if (!getCachedYearlyTaxSummary(storeId, y)) return true;
+        if (opts?.forceRefreshFromServer && !checkedYearsInMountRef.current.has(y)) return true;
+        return false;
+      });
+
+      if (yearsToFetch.length === 0) {
         setIsLoading(false);
         return;
       }
 
-      if (!opts?.forceRefreshFromServer && !opts?.rebuildFromDailyStats) {
+      const hasMissingInRam = yearsToFetch.some(y => !getCachedYearlyTaxSummary(storeId, y));
+      if (hasMissingInRam) {
         setIsLoading(true);
       }
       setLoadError('');
 
       try {
+        yearsToFetch.forEach(y => checkedYearsInMountRef.current.add(y));
         const loaded = await Promise.all(
-          uniqueYears.map(y => loadYearlyTaxSummary(storeId, y, opts))
+          yearsToFetch.map(y => loadYearlyTaxSummary(storeId, y, opts))
         );
         setSummariesByYear(prev => {
           const next = { ...prev };
@@ -133,6 +144,7 @@ export const TaxReportView = ({
           return next;
         });
       } catch (err: any) {
+        yearsToFetch.forEach(y => checkedYearsInMountRef.current.delete(y));
         console.error('Lỗi tải dữ liệu tổng hợp doanh thu năm:', err);
         setLoadError(err?.message || 'Không thể tải dữ liệu tổng hợp doanh thu. Vui lòng thử làm mới lại.');
       } finally {
@@ -142,9 +154,9 @@ export const TaxReportView = ({
     [storeId]
   );
 
-  // Tải năm đang chọn cho thẻ Tổng hợp doanh thu (KHÔNG phụ thuộc fromDate/toDate -> đổi ngày không bao giờ tải lại!)
+  // Tải & tự động vá ngày mới năm đang chọn mỗi khi mở mục Bán Hàng (KHÔNG phụ thuộc fromDate/toDate -> đổi ngày 0 Read!)
   useEffect(() => {
-    void ensureYearsLoaded([selectedYear]);
+    void ensureYearsLoaded([selectedYear], { forceRefreshFromServer: true });
   }, [selectedYear, ensureYearsLoaded]);
 
   // Lắng nghe cập nhật tức thì từ RAM cache (khi vừa thanh toán/hủy đơn trên cùng thiết bị -> 0 Read)
@@ -175,7 +187,7 @@ export const TaxReportView = ({
     if (Number.isFinite(yStart) && yStart !== selectedYear) extraYears.push(yStart);
     if (Number.isFinite(yEnd) && yEnd !== selectedYear && yEnd !== yStart) extraYears.push(yEnd);
     if (extraYears.length > 0) {
-      void ensureYearsLoaded(extraYears);
+      void ensureYearsLoaded(extraYears, { forceRefreshFromServer: true });
     }
   }, [fromDate, toDate, selectedYear, ensureYearsLoaded]);
 

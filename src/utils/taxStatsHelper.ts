@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
@@ -10,7 +11,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { eachDayOfInterval, format, parseISO } from 'date-fns';
+import { eachDayOfInterval, format, parseISO, subDays } from 'date-fns';
 import { db } from '../lib/firebase';
 import type { DailyStats, Invoice } from '../types';
 import { getVietnamBusinessDate } from './firestoreDateHelper';
@@ -29,6 +30,7 @@ export interface YearlyTaxSummaryData {
   dailyRevenues: Record<string, number>;
   dailyInvoiceCounts: Record<string, number>;
   syncedFromDailyStatsAt: string;
+  lastDailySyncDate?: string;
   updatedAt: string;
 }
 
@@ -201,12 +203,164 @@ function sanitizeNumberMap(input: unknown, expectedYearPrefix: string): Record<s
   return result;
 }
 
+async function fetchYearDailyStats(
+  storeId: string,
+  year: number,
+  fromServer: boolean
+) {
+  const statsQuery = query(
+    collection(db, 'daily_stats'),
+    where('storeId', '==', storeId),
+    where('year', '==', year)
+  );
+  const readFn = (q: typeof statsQuery) =>
+    fromServer ? getDocsFromServer(q).catch(() => getDocs(q)) : getDocs(q);
+
+  try {
+    return await readFn(statsQuery);
+  } catch (err: any) {
+    if (err?.code === 'failed-precondition' || String(err?.message || '').includes('requires an index')) {
+      const fallbackQuery = query(collection(db, 'daily_stats'), where('storeId', '==', storeId));
+      return await readFn(fallbackQuery);
+    }
+    throw err;
+  }
+}
+
+/**
+ * Tự động vá phần đuôi các ngày gần nhất (mặc định tối đa hôm qua & hôm nay = 2 Reads) trực tiếp theo Document ID `daily_stats/{storeId}_{date}`:
+ * - Không cần Composite Index, không đọc bảng `invoices` gốc.
+ * - Đảm bảo nếu nhân viên thanh toán trên App iOS/Android/Web bản cũ (chỉ ghi `daily_stats/{storeId}_{date}`),
+ *   Sổ doanh thu vẫn tự động cập nhật đủ 100% ngay khi mở trang.
+ */
+async function syncRecentDailyStatsTail(
+  storeId: string,
+  year: number,
+  current: YearlyTaxSummaryData,
+  fromServer: boolean
+): Promise<YearlyTaxSummaryData | 'NEEDS_FULL_REBUILD'> {
+  const todayVn = getVietnamBusinessDate();
+  const currentYearNum = parseInt(todayVn.slice(0, 4), 10);
+  const yearStart = `${year}-01-01`;
+  const yearEnd = year < currentYearNum ? `${year}-12-31` : todayVn;
+
+  if (year > currentYearNum) return current;
+
+  // Năm quá khứ đã đối chiếu chạm tới hết ngày 31/12 của năm đó thì dừng ở 1 Read duy nhất
+  if (year < currentYearNum && current.lastDailySyncDate && current.lastDailySyncDate >= yearEnd) {
+    return current;
+  }
+
+  const yesterdayVn = format(subDays(parseISO(`${yearEnd}T00:00:00`), 1), 'yyyy-MM-dd');
+  const rawAnchor = current.lastDailySyncDate && /^\d{4}-\d{2}-\d{2}$/.test(current.lastDailySyncDate)
+    ? current.lastDailySyncDate
+    : getVietnamBusinessDate(current.syncedFromDailyStatsAt);
+
+  let tailStart = rawAnchor < yesterdayVn ? rawAnchor : yesterdayVn;
+  if (tailStart < yearStart) tailStart = yearStart;
+  if (tailStart > yearEnd) tailStart = yearEnd;
+
+  const tailDays = eachDayOfInterval({
+    start: parseISO(tailStart),
+    end: parseISO(yearEnd),
+  }).map(d => format(d, 'yyyy-MM-dd'));
+
+  // Nếu bỏ quá 10 ngày chưa mở Bán Hàng -> gom lại 1 lần từ daily_stats của năm đó
+  if (tailDays.length > 10) {
+    return 'NEEDS_FULL_REBUILD';
+  }
+
+  const snaps = await Promise.all(
+    tailDays.map(day => {
+      const ref = doc(db, 'daily_stats', `${storeId}_${day}`);
+      return (fromServer ? getDocFromServer(ref).catch(() => getDoc(ref)) : getDoc(ref)).catch(() => null);
+    })
+  );
+
+  const nextRevs = { ...current.dailyRevenues };
+  const nextCnts = { ...current.dailyInvoiceCounts };
+  const revPatch: Record<string, any> = {};
+  const cntPatch: Record<string, any> = {};
+  let dataChanged = false;
+
+  tailDays.forEach((day, idx) => {
+    const snap = snaps[idx];
+    if (!snap || !snap.exists()) return;
+    const data = snap.data() as Partial<DailyStats>;
+    const srvRev = Number(data.totalRevenue || 0);
+    const srvCnt = Number(data.invoiceCount || 0);
+    const curRev = nextRevs[day] || 0;
+    const curCnt = nextCnts[day] || 0;
+
+    if (Number.isFinite(srvRev) && srvRev !== curRev) {
+      dataChanged = true;
+      if (srvRev > 0) {
+        nextRevs[day] = srvRev;
+        revPatch[day] = srvRev;
+      } else {
+        delete nextRevs[day];
+        revPatch[day] = deleteField();
+      }
+    }
+
+    if (Number.isFinite(srvCnt) && srvCnt !== curCnt) {
+      dataChanged = true;
+      if (srvCnt > 0) {
+        nextCnts[day] = srvCnt;
+        cntPatch[day] = srvCnt;
+      } else {
+        delete nextCnts[day];
+        cntPatch[day] = deleteField();
+      }
+    }
+  });
+
+  const targetAnchor = year < currentYearNum ? yearEnd : yesterdayVn;
+  const shouldPersistAnchor = !current.lastDailySyncDate || current.lastDailySyncDate < targetAnchor;
+
+  if (!dataChanged && !shouldPersistAnchor) {
+    return current;
+  }
+
+  const nowIso = new Date().toISOString();
+  const updated: YearlyTaxSummaryData = {
+    ...current,
+    dailyRevenues: nextRevs,
+    dailyInvoiceCounts: nextCnts,
+    lastDailySyncDate: targetAnchor > yearEnd ? yearEnd : targetAnchor,
+    updatedAt: dataChanged ? nowIso : current.updatedAt,
+  };
+
+  setCachedYearlyTaxSummary(updated);
+
+  try {
+    const yearlyRef = doc(db, 'daily_stats', getYearlyTaxDocId(storeId, year));
+    await setDoc(
+      yearlyRef,
+      {
+        storeId,
+        recordType: 'yearly_tax_summary',
+        summaryYear: year,
+        lastDailySyncDate: updated.lastDailySyncDate,
+        ...(Object.keys(revPatch).length > 0 ? { dailyRevenues: revPatch } : {}),
+        ...(Object.keys(cntPatch).length > 0 ? { dailyInvoiceCounts: cntPatch } : {}),
+        ...(dataChanged ? { updatedAt: nowIso } : {}),
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    console.warn('[YearlyTaxSummary] Không thể lưu phần cập nhật đuôi ngày mới:', err);
+  }
+
+  return updated;
+}
+
 /**
  * Đọc dữ liệu tổng hợp doanh thu năm cho mục Bán Hàng:
- * 1. Ưu tiên RAM cache trong phiên làm việc -> 0 Read, hiển thị tức thì (0ms).
- * 2. Đọc 1 document duy nhất `daily_stats/year_${storeId}_${year}` -> 1 Read cho cả năm (4 Quý + 365 ngày).
- * 3. Lần đầu tiên với cửa hàng cũ chưa có bản ghi gom năm (hoặc khi chủ quán bấm "Làm mới"):
- *    Đọc 1 lần các bản ghi `daily_stats` của năm đó, gom lại lưu vào `year_${storeId}_${year}` để mọi lần mở sau chỉ tốn 1 Read.
+ * 1. Đọc 1 document `daily_stats/year_${storeId}_${year}` trực tiếp từ server -> 1 Read cho cả năm.
+ * 2. Tự động đối chiếu thêm phần đuôi các ngày gần nhất (~2 Reads `yesterday` + `today` từ `daily_stats`)
+ *    để luôn nhận đủ đơn bán từ mọi thiết bị (kể cả App iOS/Android bản cũ) mà KHÔNG phải đọc hóa đơn chi tiết.
+ * 3. Lần đầu tiên chưa có bản ghi gom năm (hoặc khi bấm "Làm mới"): gom 1 lần từ `daily_stats` của năm đó.
  */
 export async function loadYearlyTaxSummary(
   storeId: string,
@@ -214,6 +368,8 @@ export async function loadYearlyTaxSummary(
   options?: { forceRefreshFromServer?: boolean; rebuildFromDailyStats?: boolean }
 ): Promise<YearlyTaxSummaryData> {
   const yearPrefix = `${year}-`;
+  const todayVn = getVietnamBusinessDate();
+  const currentYearNum = parseInt(todayVn.slice(0, 4), 10);
 
   if (!options?.forceRefreshFromServer && !options?.rebuildFromDailyStats) {
     const cached = getCachedYearlyTaxSummary(storeId, year);
@@ -221,10 +377,11 @@ export async function loadYearlyTaxSummary(
   }
 
   const yearlyRef = doc(db, 'daily_stats', getYearlyTaxDocId(storeId, year));
+  const preferServer = Boolean(options?.forceRefreshFromServer || options?.rebuildFromDailyStats);
 
   if (!options?.rebuildFromDailyStats) {
     try {
-      const snap = options?.forceRefreshFromServer
+      const snap = preferServer
         ? await getDocFromServer(yearlyRef).catch(() => getDoc(yearlyRef))
         : await getDoc(yearlyRef);
 
@@ -237,26 +394,23 @@ export async function loadYearlyTaxSummary(
           dailyRevenues: sanitizeNumberMap(data.dailyRevenues, yearPrefix),
           dailyInvoiceCounts: sanitizeNumberMap(data.dailyInvoiceCounts, yearPrefix),
           syncedFromDailyStatsAt: String(data.syncedFromDailyStatsAt),
+          lastDailySyncDate: typeof data.lastDailySyncDate === 'string' ? data.lastDailySyncDate : undefined,
           updatedAt: String(data.updatedAt || data.syncedFromDailyStatsAt),
         };
-        setCachedYearlyTaxSummary(normalized);
-        return normalized;
+
+        const tailSynced = await syncRecentDailyStatsTail(storeId, year, normalized, preferServer);
+        if (tailSynced !== 'NEEDS_FULL_REBUILD') {
+          setCachedYearlyTaxSummary(tailSynced);
+          return tailSynced;
+        }
       }
     } catch (err) {
       console.warn('[YearlyTaxSummary] Cảnh báo đọc bản ghi gom năm, chuyển sang gom từ daily_stats:', err);
     }
   }
 
-  // Khởi tạo lần đầu (hoặc bấm đồng bộ lại từ daily_stats): gom toàn bộ daily_stats trong năm thành 1 document duy nhất
-  const statsQuery = query(
-    collection(db, 'daily_stats'),
-    where('storeId', '==', storeId),
-    where('year', '==', year)
-  );
-
-  const statsSnap = options?.forceRefreshFromServer || options?.rebuildFromDailyStats
-    ? await getDocsFromServer(statsQuery).catch(() => getDocs(statsQuery))
-    : await getDocs(statsQuery);
+  // Khởi tạo lần đầu (hoặc khi khoảng trễ > 10 ngày / bấm Làm mới): gom toàn bộ daily_stats trong năm thành 1 document duy nhất
+  const statsSnap = await fetchYearDailyStats(storeId, year, preferServer);
 
   const dailyRevenues: Record<string, number> = {};
   const dailyInvoiceCounts: Record<string, number> = {};
@@ -276,6 +430,7 @@ export async function loadYearlyTaxSummary(
   });
 
   const nowIso = new Date().toISOString();
+  const lastDailySyncDate = year < currentYearNum ? `${year}-12-31` : todayVn;
   const summaryPayload: YearlyTaxSummaryData = {
     storeId,
     recordType: 'yearly_tax_summary',
@@ -283,6 +438,7 @@ export async function loadYearlyTaxSummary(
     dailyRevenues,
     dailyInvoiceCounts,
     syncedFromDailyStatsAt: nowIso,
+    lastDailySyncDate,
     updatedAt: nowIso,
   };
 
@@ -364,7 +520,7 @@ export async function rebuildTaxRangeFromInvoices(
   // Cập nhật các tài liệu gom năm tương ứng (cả thêm ngày có đơn và xóa ngày 0đ trong khoảng quét)
   const yearsInRange = [...new Set(allDays.map(d => parseInt(d.slice(0, 4), 10)))];
   for (const year of yearsInRange) {
-    const currentSummary = await loadYearlyTaxSummary(storeId, year);
+    const currentSummary = await loadYearlyTaxSummary(storeId, year, { forceRefreshFromServer: true });
     const nextRevs = { ...currentSummary.dailyRevenues };
     const nextCnts = { ...currentSummary.dailyInvoiceCounts };
 
